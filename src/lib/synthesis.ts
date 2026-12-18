@@ -152,21 +152,9 @@ export function generateAttackChainGraph(target: string, findings: Finding[]): A
   return { nodes, edges };
 }
 
-export function computeHistoricalDelta(
-  currentFindings: Finding[],
-  previousFindings: Finding[]
-): { newFindings: Finding[]; resolvedFindings: Finding[]; persistingFindings: Finding[] } {
-  const prevTitles = new Set(previousFindings.map((f) => f.title));
-  const currTitles = new Set(currentFindings.map((f) => f.title));
-
-  const newFindings = currentFindings.filter((f) => !prevTitles.has(f.title)).map((f) => ({ ...f, delta: "new" as const }));
-  const persistingFindings = currentFindings.filter((f) => prevTitles.has(f.title)).map((f) => ({ ...f, delta: "persisting" as const }));
-  const resolvedFindings = previousFindings.filter((f) => !currTitles.has(f.title)).map((f) => ({ ...f, delta: "resolved" as const }));
-
-  return { newFindings, resolvedFindings, persistingFindings };
-}
-
-export function riskScore(findings: Finding[]): number {
+export function riskScore(all: Finding[]): number {
+  // Findings triaged as false positive or fixed no longer contribute risk.
+  const findings = all.filter((f) => f.triageStatus !== "false_positive" && f.triageStatus !== "remediated");
   const counts = countBySeverity(findings);
 
   // EPSS / KEV boost — capped to prevent runaway inflation

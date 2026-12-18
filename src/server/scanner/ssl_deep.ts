@@ -1,5 +1,6 @@
 import * as tls from "node:tls";
 import type { Finding } from "../types";
+import { guardedSocketOptions } from "../net";
 
 export interface SslAuditResult {
   findings: Finding[];
@@ -8,7 +9,8 @@ export interface SslAuditResult {
 
 export async function runSslAudit(
   target: string,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<SslAuditResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -31,6 +33,7 @@ export async function runSslAudit(
           port,
           servername: hostname,
           rejectUnauthorized: false,
+          ...guardedSocketOptions(),
           timeout: 4000,
         },
         () => resolve(sock)
@@ -48,6 +51,7 @@ export async function runSslAudit(
 
     socket.end();
 
+    onProgress(60);
     emit(`[ssl_deep] Negotiated ${protocol} with cipher ${cipher.name} (${cipher.standardName || "N/A"})`);
 
     if (protocol === "TLSv1" || protocol === "TLSv1.1") {
@@ -61,7 +65,7 @@ export async function runSslAudit(
         port: 443,
         service: "https",
         tags: ["tls", "deprecated", "compliance"],
-        compliance: { owasp: "A02:2021-Cryptographic Failures", cis: "3.1" },
+        compliance: { owasp: "A02:2021-Cryptographic Failures" },
         mitreTechnique: "T1040 - Network Sniffing",
         confidence: 98,
         note: "Disable TLS 1.0 and 1.1; enforce TLS 1.2 and TLS 1.3 only.",

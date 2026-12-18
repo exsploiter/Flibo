@@ -1,3 +1,4 @@
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface AuthSurfaceResult {
@@ -7,7 +8,8 @@ export interface AuthSurfaceResult {
 
 export async function runAuthSurfaceScan(
   target: string,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<AuthSurfaceResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -23,7 +25,7 @@ export async function runAuthSurfaceScan(
   emit(`[auth_surface] Mapping authentication endpoints & session cookie security on ${baseUrl}`);
 
   try {
-    const res = await fetch(baseUrl, {
+    const res = await scanFetch(baseUrl, {
       method: "GET",
       signal: AbortSignal.timeout(3500),
     });
@@ -49,7 +51,7 @@ export async function runAuthSurfaceScan(
           detail: `Cookie '${name}' is issued without ${!isSecure ? "Secure" : ""} ${!isHttpOnly ? "HttpOnly" : ""} attributes.`,
           tags: ["auth", "cookie", "xss", "session"],
           mitreTechnique: "T1539 - Steal Web Session Cookie",
-          compliance: { owasp: "A07:2021-Identification and Authentication Failures", cis: "3.2" },
+          compliance: { owasp: "A07:2021-Identification and Authentication Failures" },
           confidence: 100,
           note: "Set 'Secure', 'HttpOnly', and 'SameSite=Lax/Strict' flags on all session cookies.",
         });
@@ -58,9 +60,11 @@ export async function runAuthSurfaceScan(
 
     // Auth portals
     const authPaths = ["/login", "/signin", "/auth/login", "/oauth/authorize"];
-    for (const path of authPaths) {
+    onProgress(40);
+    for (const [i, path] of authPaths.entries()) {
+      onProgress(40 + Math.round((i / authPaths.length) * 55));
       try {
-        const authRes = await fetch(`${baseUrl}${path}`, { signal: AbortSignal.timeout(2000) });
+        const authRes = await scanFetch(`${baseUrl}${path}`, { signal: AbortSignal.timeout(2000) });
         if (authRes.status === 200) {
           emit(`[auth_surface] Identified active authentication entry point: ${path}`);
           findings.push({

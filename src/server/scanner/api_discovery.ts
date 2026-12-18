@@ -1,3 +1,4 @@
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface ApiDiscoveryResult {
@@ -7,7 +8,8 @@ export interface ApiDiscoveryResult {
 
 export async function runApiDiscovery(
   target: string,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<ApiDiscoveryResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -24,9 +26,10 @@ export async function runApiDiscovery(
 
   // 1. OpenAPI / Swagger check
   const apiPaths = ["/openapi.json", "/swagger.json", "/api-docs", "/v1/api-docs"];
-  for (const path of apiPaths) {
+  for (const [i, path] of apiPaths.entries()) {
+    onProgress(10 + Math.round((i / apiPaths.length) * 70));
     try {
-      const res = await fetch(`${baseUrl}${path}`, {
+      const res = await scanFetch(`${baseUrl}${path}`, {
         headers: { "User-Agent": "Flibo-SecOps/2.0" },
         signal: AbortSignal.timeout(2500),
       });
@@ -56,9 +59,10 @@ export async function runApiDiscovery(
   }
 
   // 2. GraphQL Introspection Probe
+  onProgress(80);
   try {
     const gqlUrl = `${baseUrl}/graphql`;
-    const res = await fetch(gqlUrl, {
+    const res = await scanFetch(gqlUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

@@ -1,3 +1,6 @@
+import { ctSubdomains } from "../intel/passive";
+import { resolveRecords } from "../net";
+import { scanFetch } from "../net";
 import dns from "node:dns/promises";
 import type { Finding } from "../types";
 
@@ -69,23 +72,23 @@ export async function runDnsScan(options: DnsScanOptions): Promise<Finding[]> {
   options.onProgress(15);
 
   try {
-    const aRecords = await dns.resolve4(host).catch(() => []);
+    const aRecords = await resolveRecords<string>(host, "A").catch(() => []);
     if (aRecords.length > 0) {
       options.onLog(`[DnsEnum] A records: ${aRecords.join(", ")}`);
     }
 
-    const aaaaRecords = await dns.resolve6(host).catch(() => []);
+    const aaaaRecords = await resolveRecords<string>(host, "AAAA").catch(() => []);
     if (aaaaRecords.length > 0) {
       options.onLog(`[DnsEnum] AAAA records: ${aaaaRecords.join(", ")}`);
     }
 
-    const mxRecords = await dns.resolveMx(host).catch(() => []);
+    const mxRecords = await resolveRecords<{ exchange: string; priority: number }>(host, "MX").catch(() => []);
     if (mxRecords.length > 0) {
       options.onLog(`[DnsEnum] MX mail exchangers: ${mxRecords.map((m) => `${m.exchange} (pri: ${m.priority})`).join(", ")}`);
     }
 
     // Check TXT for SPF and DMARC
-    const txtRecords = await dns.resolveTxt(host).catch(() => []);
+    const txtRecords = await resolveRecords<string[]>(host, "TXT").catch(() => []);
     const flatTxt = txtRecords.map((t) => t.join(""));
     const hasSpf = flatTxt.some((t) => t.includes("v=spf1"));
     if (!hasSpf) {
@@ -106,7 +109,7 @@ export async function runDnsScan(options: DnsScanOptions): Promise<Finding[]> {
 
     // Check DMARC
     try {
-      const dmarcTxt = await dns.resolveTxt(`_dmarc.${host}`).catch(() => []);
+      const dmarcTxt = await resolveRecords<string[]>(`_dmarc.${host}`, "TXT").catch(() => []);
       const hasDmarc = dmarcTxt.some((t) => t.join("").includes("v=DMARC1"));
       if (!hasDmarc) {
         options.onLog(`[DnsEnum] WARNING: Missing DMARC record on _dmarc.${host}`);
@@ -132,40 +135,25 @@ export async function runDnsScan(options: DnsScanOptions): Promise<Finding[]> {
 
   options.onProgress(35);
 
-  // 2. Passive Certificate Transparency Enumeration (crt.sh)
-  options.onLog(`[DnsEnum] Checking Certificate Transparency logs for historical subdomains...`);
+  // 2. Passive Certificate Transparency Enumeration (crt.sh + CertSpotter, in parallel)
+  options.onLog(`[DnsEnum] Querying Certificate Transparency logs (crt.sh, CertSpotter)...`);
   const discoveredSubdomains = new Set<string>();
-
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2800);
-    const crtRes = await fetch(`https://crt.sh/?q=%25.${encodeURIComponent(host)}&output=json`, {
-      signal: controller.signal,
-      headers: { "User-Agent": "FliboReconBot/2.0" },
-    }).catch(() => null);
-
-    clearTimeout(timeout);
-
-    if (crtRes && crtRes.ok) {
-      const data = (await crtRes.json()) as Array<{ name_value?: string }>;
-      if (Array.isArray(data)) {
-        for (const item of data) {
-          if (item.name_value) {
-            const subs = item.name_value.split("\n");
-            for (const sub of subs) {
-              const clean = sub.trim().toLowerCase().replace(/^\*\./, "");
-              if (clean.endsWith(host) && clean !== host) {
-                discoveredSubdomains.add(clean);
-              }
-            }
-          }
-        }
-        options.onLog(`[DnsEnum] Certificate Transparency logs yielded ${discoveredSubdomains.size} certificates`);
-      }
-    }
-  } catch {
-    options.onLog(`[DnsEnum] crt.sh CT lookup timed out or unavailable — falling back to active bruteforce`);
+  const ct = await ctSubdomains(host);
+  for (const src of ct.sources) {
+    options.onLog(
+      src.ok
+        ? `[DnsEnum] ${src.name}: ${src.count} subdomains in issued certificates`
+        : `[DnsEnum] [!] ${src.name} unavailable (${src.error}); continuing with other sources`,
+    );
   }
+  // Resolving every CT name can exceed the agent's time budget on large estates.
+  const ctCap = options.intensity === "quick" ? 100 : options.intensity === "deep" ? 600 : 250;
+  ct.subdomains.slice(0, ctCap).forEach((s) => discoveredSubdomains.add(s));
+  const fromCt = new Set(discoveredSubdomains);
+  options.onLog(
+    `[DnsEnum] Certificate Transparency total: ${ct.subdomains.length} unique subdomains` +
+      (ct.subdomains.length > ctCap ? ` (validating the first ${ctCap} at ${options.intensity} intensity)` : ""),
+  );
 
   options.onProgress(55);
 
@@ -179,14 +167,14 @@ export async function runDnsScan(options: DnsScanOptions): Promise<Finding[]> {
   options.onLog(`[DnsEnum] Validating ${subList.length} candidate subdomains in parallel...`);
 
   let resolvedCount = 0;
-  const BATCH = 8; // parallel DNS lookups per batch
+  const BATCH = 25; // parallel DNS lookups per batch
 
     for (let i = 0; i < subList.length; i += BATCH) {
       if (options.shouldStop()) break;
           const batch = subList.slice(i, i + BATCH);
           const results = await Promise.allSettled(
             batch.map(async (sub) => {
-              const ips = await dns.resolve4(sub);
+              const ips = await resolveRecords<string>(sub, "A");
               return { sub, ips };
             })
           );
@@ -199,14 +187,19 @@ export async function runDnsScan(options: DnsScanOptions): Promise<Finding[]> {
               const severity = isSensitive ? "medium" : "info";
               options.onLog(`[DnsEnum] [+] RESOLVED: ${sub} -> [${ips.join(", ")}]`);
               findings.push({
-                id: `find-sub-${sub}-${Date.now()}`,
+                id: `find-sub-${sub}`,
                 agent: "subdomain-enum",
                 kind: "subdomain",
                 severity,
                 title: `Discovered Subdomain: ${sub}`,
                 detail: `Active DNS resolution for ${sub} points to: ${ips.join(", ")}. ${isSensitive ? "High value target (administrative/internal/staging environment)." : ""
                   }`,
-                tags: ["subdomain", "dns", isSensitive ? "sensitive-asset" : "public-asset"],
+                tags: [
+                  "subdomain",
+                  "dns",
+                  fromCt.has(sub) ? "ct-log" : "bruteforce",
+                  isSensitive ? "sensitive-asset" : "public-asset",
+                ],
                 note: `Resolved IPv4: ${ips.join(", ")}`,
               });
             }

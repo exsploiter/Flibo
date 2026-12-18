@@ -1,3 +1,4 @@
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface WafCdnResult {
@@ -9,7 +10,8 @@ export interface WafCdnResult {
 
 export async function runWafCdnAudit(
   target: string,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<WafCdnResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -28,7 +30,7 @@ export async function runWafCdnAudit(
   let provider: string | undefined;
 
   try {
-    const res = await fetch(url, {
+    const res = await scanFetch(url, {
       method: "GET",
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Flibo/2.0",

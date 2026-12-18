@@ -1,3 +1,4 @@
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface CmsFingerprintResult {
@@ -7,7 +8,8 @@ export interface CmsFingerprintResult {
 
 export async function runCmsFingerprint(
   target: string,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<CmsFingerprintResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -24,7 +26,7 @@ export async function runCmsFingerprint(
 
   try {
     // 1. WordPress Probe
-    const wpRes = await fetch(`${baseUrl}/wp-json/`, { signal: AbortSignal.timeout(2500) }).catch(() => null);
+    const wpRes = await scanFetch(`${baseUrl}/wp-json/`, { signal: AbortSignal.timeout(2500) }).catch(() => null);
     if (wpRes && wpRes.status === 200) {
       const data = await wpRes.json().catch(() => null);
       if (data && data.name) {
@@ -44,7 +46,8 @@ export async function runCmsFingerprint(
     }
 
     // 2. XML-RPC Exposure
-    const xmlrpcRes = await fetch(`${baseUrl}/xmlrpc.php`, {
+    onProgress(50);
+    const xmlrpcRes = await scanFetch(`${baseUrl}/xmlrpc.php`, {
       method: "POST",
       body: "<methodCall><methodName>system.listMethods</methodName><params></params></methodCall>",
       signal: AbortSignal.timeout(2500),

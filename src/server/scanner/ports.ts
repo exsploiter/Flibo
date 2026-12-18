@@ -1,6 +1,7 @@
 import net from "node:net";
-import dns from "node:dns/promises";
 import type { Finding, Severity } from "../types";
+import { egressGuardEnabled, isPublicIp, resolveIPv4 } from "../net";
+import { CLOUD_EXTRA_PORTS, TOP_TCP_PORTS } from "./top-ports";
 
 export interface PortScanOptions {
   target: string;
@@ -10,6 +11,8 @@ export interface PortScanOptions {
   onProgress: (pct: number) => void;
   onLog: (line: string) => void;
   shouldStop: () => boolean;
+  /** Epoch ms: stop starting new probes after this, so the agent finishes inside its budget. */
+  deadline?: number | undefined;
 }
 
 export interface DiscoveredPort {
@@ -20,13 +23,6 @@ export interface DiscoveredPort {
   latencyMs: number;
   severity: Severity;
 }
-
-const COMMON_PORTS = [
-  21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 443, 445, 993, 995,
-  1433, 1521, 2049, 2082, 2083, 2086, 2087, 3000, 3128, 3306, 3389,
-  5000, 5432, 5900, 5901, 6379, 8000, 8008, 8080, 8081, 8443, 8888,
-  9000, 9090, 9200, 9300, 11211, 27017, 28017
-];
 
 const KNOWN_SERVICES: Record<number, { service: string; severity: Severity; note?: string }> = {
   21: { service: "ftp", severity: "medium", note: "Cleartext file transfer protocol" },
@@ -64,44 +60,48 @@ const KNOWN_SERVICES: Record<number, { service: string; severity: Severity; note
   27017: { service: "mongodb", severity: "critical", note: "MongoDB NoSQL database port" },
 };
 
-export function parsePortList(config: string, intensity: "quick" | "standard" | "deep"): number[] {
-  // If custom ports specified (not a preset), parse custom first
-  if (config && config !== "top-100" && config !== "top-1000" && config !== "all-65k" && config !== "custom") {
-    const list: number[] = [];
-    const parts = config.split(/[,;\s]+/);
-    for (const part of parts) {
-      if (part.includes("-")) {
-        const [startStr, endStr] = part.split("-");
-        const start = parseInt(startStr || "0", 10);
-        const end = parseInt(endStr || "0", 10);
-        if (!isNaN(start) && !isNaN(end) && start > 0 && end <= 65535) {
-          for (let p = Math.min(start, end); p <= Math.max(start, end); p++) {
-            if (list.length < 500) list.push(p);
-          }
-        }
-      } else {
-        const p = parseInt(part, 10);
-        if (!isNaN(p) && p > 0 && p <= 65535) {
-          list.push(p);
-        }
-      }
-    }
-    if (list.length > 0) return Array.from(new Set(list));
-  }
+export const PORT_PRESETS = ["top-100", "top-1000"] as const;
 
-  if (config === "top-100" || intensity === "quick") {
-    return COMMON_PORTS.slice(0, 25);
-  }
-  if (config === "top-1000" || intensity === "standard") {
-    return COMMON_PORTS;
-  }
-  if (intensity === "deep" || config === "all-65k") {
-    return Array.from(new Set([...COMMON_PORTS, ...Array.from({ length: 60 }, (_, i) => 8000 + i)]));
-  }
+/** Old preset names that may still be stored on saved scans. */
+const LEGACY_PRESETS: Record<string, (typeof PORT_PRESETS)[number]> = {
+  "all-65k": "top-1000",
+};
 
-  return COMMON_PORTS;
+export function isPortPreset(config: string): boolean {
+  return (PORT_PRESETS as readonly string[]).includes(config) || config in LEGACY_PRESETS;
 }
 
+/** Hard cap for custom lists; serverless time budgets make more than this impractical. */
+export const MAX_CUSTOM_PORTS = 2000;
+
+/**
+ * Resolve a port configuration to the exact list probed.
+ *  - "top-100" / "top-1000": Nmap's most frequently open TCP ports, plus a
+ *    small set of high-impact cloud service ports (see top-ports.ts).
+ *  - anything else: a custom list such as "22,80,8000-8100".
+ * Intensity changes timeouts, never which ports are scanned.
+ */
+export function parsePortList(config: string, _intensity?: "quick" | "standard" | "deep"): number[] {
+  const preset = LEGACY_PRESETS[config] ?? config;
+  if (preset === "top-100") return [...new Set([...TOP_TCP_PORTS.slice(0, 100), ...CLOUD_EXTRA_PORTS])];
+  if (preset === "top-1000") return [...new Set([...TOP_TCP_PORTS, ...CLOUD_EXTRA_PORTS])];
+
+  const list = new Set<number>();
+  for (const part of (config || "").split(/[,;\s]+/)) {
+    if (!part) continue;
+    const range = part.match(/^(\d+)-(\d+)$/);
+    if (range) {
+      const lo = Math.max(1, Math.min(+range[1]!, +range[2]!));
+      const hi = Math.min(65535, Math.max(+range[1]!, +range[2]!));
+      for (let p = lo; p <= hi && list.size < MAX_CUSTOM_PORTS; p++) list.add(p);
+    } else if (/^\d+$/.test(part)) {
+      const p = parseInt(part, 10);
+      if (p > 0 && p <= 65535 && list.size < MAX_CUSTOM_PORTS) list.add(p);
+    }
+  }
+  // An empty or unparseable custom list falls back to the default preset.
+  return list.size ? [...list] : parsePortList("top-1000");
+}
 
 function cleanHost(target: string): string {
   let host = target.trim();
@@ -189,7 +189,7 @@ export async function runPortScan(options: PortScanOptions): Promise<Finding[]> 
   // Resolve hostname to IP once to eliminate redundant DNS overhead per socket
   let targetIp = host;
   try {
-    const addresses = await dns.resolve4(host);
+    const addresses = await resolveIPv4(host);
     if (addresses && addresses[0]) {
       targetIp = addresses[0];
       options.onLog(`[PortScan] Resolved ${host} -> ${targetIp}`);
@@ -198,74 +198,76 @@ export async function runPortScan(options: PortScanOptions): Promise<Finding[]> 
     // Keep raw host if lookup fails (e.g. localhost or IP)
   }
 
-  const concurrency = options.stealth ? 6 : 20;
-  const timeoutMs = options.intensity === "quick" ? 600 : 900;
+  // Public deployments must never be used to probe loopback, cloud metadata or private networks.
+  if (egressGuardEnabled() && !isPublicIp(targetIp)) {
+    throw new Error(`Refusing to scan non-public address ${targetIp} (${host})`);
+  }
+
+  // Full TCP connect probes from a worker pool: a slow port never holds up the others.
+  const concurrency = options.stealth ? 8 : 150;
+  const timeoutMs = options.intensity === "quick" ? 700 : options.intensity === "deep" ? 1500 : 1000;
+  const stealthDelayMs = options.stealth ? 120 : 0;
   let completed = 0;
+  let next = 0;
+  let lastPct = 0;
+  let stoppedReason: string | null = null;
 
   options.onProgress(6);
 
-  for (let i = 0; i < ports.length; i += concurrency) {
-    if (options.shouldStop()) {
-      options.onLog(`[PortScan] Scan cancelled by operator`);
-      break;
-    }
-
-    const batch = ports.slice(i, i + concurrency);
-    const results = await Promise.all(
-      batch.map(async (port) => {
-        const res = await probePort(targetIp, port, timeoutMs);
-        completed++;
-        const pct = Math.min(96, Math.max(8, Math.round((completed / ports.length) * 100)));
-        options.onProgress(pct);
-        return { port, ...res };
-      })
+  const record = (port: number, r: { open: boolean; latencyMs: number; banner?: string }) => {
+    if (!r.open) return;
+    const meta = KNOWN_SERVICES[port] ?? { service: `port-${port}`, severity: "info" as Severity };
+    const cleanBanner = r.banner ? r.banner.replace(/[\r\n]+/g, " ").slice(0, 100) : undefined;
+    options.onLog(
+      `[PortScan] DISCOVERED OPEN: ${port}/tcp (${meta.service}) - ${r.latencyMs}ms${cleanBanner ? ` - [${cleanBanner}]` : ""}`,
     );
+    findings.push({
+      id: `find-port-${port}`,
+      agent: "port-scan",
+      kind: "port",
+      severity: meta.severity,
+      title: `Open Port ${port}/TCP (${meta.service.toUpperCase()})`,
+      port,
+      protocol: "tcp",
+      service: meta.service,
+      banner: cleanBanner || `${meta.service} on port ${port}`,
+      detail: `Port ${port}/tcp accepted a TCP connection. Response latency: ${r.latencyMs}ms. ${meta.note || ""}`,
+      tags: ["network", "tcp", meta.service],
+      note: `Found by TCP connect probe. RTT ${r.latencyMs}ms.`,
+    });
+  };
 
-    for (const r of results) {
-      if (r.open) {
-        const meta = KNOWN_SERVICES[r.port] ?? {
-          service: `port-${r.port}`,
-          severity: "info",
-        };
-
-        const cleanBanner = r.banner
-          ? r.banner.replace(/[\r\n]+/g, " ").slice(0, 100)
-          : undefined;
-
-        options.onLog(
-          `[PortScan] DISCOVERED OPEN: ${r.port}/tcp (${meta.service}) - ${r.latencyMs}ms${
-            cleanBanner ? ` - [${cleanBanner}]` : ""
-          }`
-        );
-
-        findings.push({
-          id: `find-port-${r.port}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          agent: "port-scan",
-          kind: "port",
-          severity: meta.severity,
-          title: `Open Port ${r.port}/TCP (${meta.service.toUpperCase()})`,
-          port: r.port,
-          protocol: "tcp",
-          service: meta.service,
-          banner: cleanBanner || `${meta.service} on port ${r.port}`,
-          detail: `Port ${r.port}/tcp is publicly accessible. Response latency: ${r.latencyMs}ms. ${meta.note || ""}`,
-          tags: ["network", "tcp", meta.service],
-          note: `Auto-discovered via TCP SYN probe. RTT ${r.latencyMs}ms.`,
-        });
+  const worker = async () => {
+    while (next < ports.length) {
+      if (options.shouldStop()) {
+        stoppedReason ??= "cancelled by operator";
+        return;
       }
+      if (options.deadline && Date.now() > options.deadline) {
+        stoppedReason ??= "time budget reached";
+        return;
+      }
+      const port = ports[next++]!;
+      record(port, await probePort(targetIp, port, timeoutMs));
+      completed++;
+      const pct = Math.min(96, Math.max(8, Math.round((completed / ports.length) * 100)));
+      if (pct > lastPct) {
+        lastPct = pct;
+        options.onProgress(pct);
+      }
+      if (stealthDelayMs) await new Promise((r) => setTimeout(r, stealthDelayMs));
     }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, ports.length) }, worker));
 
-    const pct = Math.round((completed / ports.length) * 100);
-    options.onProgress(pct);
-
-    if (options.stealth) {
-      await new Promise((r) => setTimeout(r, 200));
-    }
+  findings.sort((a, b) => (a.port ?? 0) - (b.port ?? 0));
+  if (stoppedReason) {
+    options.onLog(`[PortScan] [!] Stopped early (${stoppedReason}): ${ports.length - completed} of ${ports.length} ports not probed`);
   }
 
   options.onProgress(100);
   options.onLog(
-    `[PortScan] Completed sweep: ${ports.length} ports probed, ${findings.length} open ports detected`
+    `[PortScan] Completed sweep: ${completed} of ${ports.length} ports probed, ${findings.length} open`
   );
   return findings;
 }

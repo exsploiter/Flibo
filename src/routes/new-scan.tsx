@@ -1,4 +1,4 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -7,16 +7,17 @@ import {
   Crosshair,
   EyeOff,
   FileUp,
+  Loader2,
   Play,
   RotateCcw,
   Tag,
 } from "lucide-react";
 import { parseTargets, TYPE_LABELS, type DetectedType } from "@/lib/detect";
-import { AGENTS } from "@/lib/mock";
-import { addScan, addTargetHistory, getTargetHistory } from "@/lib/store";
+import { AGENTS } from "@/lib/agents";
+import { PROFILES } from "@/lib/profiles";
+import { createScan, getTargetHistory, refreshScans } from "@/lib/store";
 import { ensureRunner } from "@/lib/runner";
-import { api } from "@/lib/api";
-import type { Scan } from "@/lib/types";
+import { useServerConfig } from "@/lib/server-config";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
@@ -26,6 +27,9 @@ import { useMounted } from "@/lib/hooks";
 
 export const Route = createFileRoute("/new-scan")({
   component: NewScan,
+  // ?target=host pre-fills the target box (used by the asset inventory).
+  validateSearch: (search: Record<string, unknown>): { target?: string } =>
+    typeof search["target"] === "string" ? { target: search["target"].slice(0, 500) } : {},
   head: () => ({
     meta: [
       { title: "New Scan — Flibo" },
@@ -52,24 +56,19 @@ const TYPE_CHIP: Record<DetectedType, string> = {
 };
 
 const INTENSITY = [
-  { id: "quick", label: "Quick", hint: "top 100 ports · fastest" },
-  { id: "standard", label: "Standard", hint: "top 1000 ports · balanced" },
-  { id: "deep", label: "Deep", hint: "all 65k ports · slow, loud" },
+  { id: "quick", label: "Quick", hint: "Top 100 ports · short timeouts" },
+  { id: "standard", label: "Standard", hint: "Top 1000 ports · balanced" },
+  { id: "deep", label: "Deep", hint: "Top 1000 · patient timeouts, more CVEs" },
 ] as const;
 
-const PROFILES = [
-  { id: "quick-sweep", label: "Quick Sweep", agents: ["port-scan", "os-detection"], intensity: "quick" as const, ports: "top-100", stealth: false },
-  { id: "full-audit", label: "Full V2 Spectrum", agents: AGENTS.map((a) => a.id), intensity: "standard" as const, ports: "top-1000", stealth: false },
-  { id: "cloud-takeover", label: "Cloud & Takeover", agents: ["subdomain-enum", "takeover-audit", "cloud-recon", "osint-recon"], intensity: "quick" as const, ports: "top-100", stealth: true },
-  { id: "web-threat", label: "Web Threat Model", agents: ["port-scan", "waf-cdn", "ssl-deep", "webcontent", "api-discovery", "cms-fingerprint", "auth-surface", "cve-matcher"], intensity: "standard" as const, ports: "top-1000", stealth: false },
-];
 
 function NewScan() {
   const mounted = useMounted();
   const navigate = useNavigate();
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const [text, setText] = useState("");
+  const { target: prefill } = Route.useSearch();
+  const [text, setText] = useState(prefill ?? "");
   const [override, setOverride] = useState<"" | Exclude<DetectedType, "empty" | "invalid">>("");
   const [name, setName] = useState("");
   const [tags, setTags] = useState("");
@@ -78,6 +77,9 @@ function NewScan() {
   const [customPorts, setCustomPorts] = useState("");
   const [stealth, setStealth] = useState(false);
   const [selectedAgents, setSelectedAgents] = useState<string[]>(AGENTS.map((a) => a.id));
+  const [launching, setLaunching] = useState(false);
+  const config = useServerConfig();
+  const publicMode = config?.mode === "public";
 
   const parsed = useMemo(() => parseTargets(text), [text]);
   const invalid = parsed.filter((t) => !t.valid && !override);
@@ -86,7 +88,20 @@ function NewScan() {
     .map((t) => ({ raw: t.raw, type: override || t.type }));
   const history = mounted ? getTargetHistory() : [];
 
-  const canLaunch = validTargets.length > 0 && invalid.length === 0 && selectedAgents.length > 0;
+  // Each host becomes its own scan; CIDR ranges expand to their hosts (up to a /24).
+  const hostCount = validTargets.reduce((n, t) => {
+    if (t.type !== "cidr") return n + 1;
+    const mask = parseInt(t.raw.split("/")[1] ?? "32", 10);
+    const size = 2 ** (32 - mask);
+    return n + (size <= 2 ? size : size - 2);
+  }, 0);
+  const maxTargets = publicMode ? (config?.limits?.maxTargetsPerLaunch ?? 1) : 256;
+  const rangeTooBig = validTargets.some(
+    (t) => t.type === "cidr" && parseInt(t.raw.split("/")[1] ?? "32", 10) < 24,
+  );
+  const tooManyTargets = rangeTooBig || hostCount > maxTargets;
+  const canLaunch =
+    validTargets.length > 0 && invalid.length === 0 && selectedAgents.length > 0 && !tooManyTargets && !launching;
 
   async function pasteFromClipboard() {
     try {
@@ -117,45 +132,43 @@ function NewScan() {
     toast.success(`Profile applied — ${p.label}`);
   }
 
-  function launch() {
+  async function launch() {
     if (!canLaunch) return;
-    const targets = validTargets.map((t) => t.raw);
-    const id = `scan-${Date.now()}`;
-    const scan: Scan = {
-      id,
-      name: name.trim() || `Recon — ${targets[0]}`,
-      target: targets[0] ?? "",
-      targets,
-      tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
-      config: {
-        intensity,
-        agents: selectedAgents,
-        ports: ports === "custom" ? customPorts || "custom" : ports,
-        stealth,
-        scheduled: null,
-      },
-      status: "running",
-      createdAt: Date.now(),
-      agents: AGENTS.filter((a) => selectedAgents.includes(a.id)).map((a, i) => ({
-        id: a.id,
-        name: a.name,
-        status: i === 0 ? "running" : "queued",
-        progress: i === 0 ? 6 : 0,
-        logs: [`[${new Date().toTimeString().slice(0, 8)}] Registered probe agent`],
-      })),
-      findings: [],
-    };
-    addScan(scan);
-    addTargetHistory(targets);
-    ensureRunner(id);
-    toast.success("Scan launched", { description: scan.name });
-    void navigate({ to: "/scan/$id", params: { id } });
+    setLaunching(true);
+    try {
+      const targets = validTargets.map((t) => t.raw);
+      const scan = await createScan({
+        name: name.trim() || undefined,
+        targets,
+        tags: tags.split(",").map((t) => t.trim()).filter(Boolean),
+        config: {
+          intensity,
+          agents: selectedAgents,
+          ports: ports === "custom" ? customPorts || "top-1000" : ports,
+          stealth,
+        },
+      });
+      ensureRunner(scan.id);
+      if (scan.groupSize && scan.groupSize > 1) {
+        void refreshScans();
+        toast.success(`Launched ${scan.groupSize} scans`, {
+          description: "Hosts are scanned one after another",
+        });
+      } else {
+        toast.success("Scan launched", { description: scan.name });
+      }
+      void navigate({ to: "/scan/$id", params: { id: scan.id } });
+    } catch (err) {
+      toast.error("Scan not started", { description: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setLaunching(false);
+    }
   }
 
   const portOptions = [
     { id: "top-100", label: "Top 100" },
     { id: "top-1000", label: "Top 1000" },
-    { id: "1-65535", label: "All 1–65535" },
+    ...(publicMode ? [] : [{ id: "1-500", label: "Range 1–500" }]),
     { id: "custom", label: "Custom" },
   ];
 
@@ -247,6 +260,32 @@ function NewScan() {
               </div>
             )}
 
+            {publicMode && config.demoTargets.length > 0 && (
+              <div className="mt-4 border-t border-border/40 pt-3">
+                <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground/70">
+                  Demo targets — scanning permitted by their owners
+                </span>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {config.demoTargets.map((h) => (
+                    <button
+                      key={h}
+                      onClick={() => setText(h)}
+                      className="rounded-lg border border-primary/30 bg-primary/5 px-2 py-1 font-mono text-[11px] text-primary transition-colors hover:bg-primary/10"
+                    >
+                      {h}
+                    </button>
+                  ))}
+                </div>
+                <p className="mt-2 text-[11px] text-muted-foreground">
+                  To scan your own domain, verify it first under{" "}
+                  <Link to="/settings" className="text-primary underline-offset-2 hover:underline">
+                    Settings → Verified domains
+                  </Link>
+                  . One target per scan in the public demo.
+                </p>
+              </div>
+            )}
+
             {history.length > 0 && (
               <div className="mt-4 border-t border-border/40 pt-3">
                 <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-muted-foreground/70">
@@ -323,13 +362,13 @@ function NewScan() {
             <h2 className="text-sm font-semibold text-foreground">
               Scan Intensity
             </h2>
-            <div className="mt-3 grid grid-cols-3 gap-2">
-              {INTENSITY.map((i) => (
+            <div className={`mt-3 grid gap-2 ${publicMode ? "grid-cols-2" : "grid-cols-3"}`}>
+              {INTENSITY.filter((i) => !publicMode || i.id !== "deep").map((i) => (
                 <button
                   key={i.id}
                   onClick={() => {
                     setIntensity(i.id);
-                    setPorts(i.id === "quick" ? "top-100" : i.id === "standard" ? "top-1000" : "1-65535");
+                    setPorts(i.id === "quick" ? "top-100" : "top-1000");
                   }}
                   className={`rounded-2xl border p-3 text-left transition-colors ${
                     intensity === i.id
@@ -424,11 +463,18 @@ function NewScan() {
             </div>
 
             <Button variant="hero" size="lg" className="mt-5 w-full rounded-2xl" disabled={!canLaunch} onClick={launch}>
-              <Play className="size-4" /> Launch scan
+              {launching ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}{" "}
+              {hostCount > 1 ? `Launch ${hostCount} scans` : "Launch scan"}
             </Button>
             {!canLaunch && (
               <p className="mt-2 text-center font-mono text-[11px] text-muted-foreground">
-                {invalid.length > 0
+                {launching
+                  ? "starting…"
+                  : rangeTooBig
+                  ? "CIDR ranges up to /24 (256 addresses) are supported"
+                  : tooManyTargets
+                  ? `up to ${maxTargets} hosts per launch (${hostCount} entered)`
+                  : invalid.length > 0
                   ? "resolve invalid tokens to continue"
                   : validTargets.length === 0
                     ? "add at least one valid target"

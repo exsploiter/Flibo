@@ -1,3 +1,4 @@
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface HttpScanOptions {
@@ -40,7 +41,7 @@ export async function runHttpScan(options: HttpScanOptions): Promise<Finding[]> 
     options.onLog(`[TechFingerprint] Sending HTTPS request to ${httpsUrl}`);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
-    res = await fetch(httpsUrl, {
+    res = await scanFetch(httpsUrl, {
       signal: controller.signal,
       redirect: "follow",
       headers: {
@@ -55,7 +56,7 @@ export async function runHttpScan(options: HttpScanOptions): Promise<Finding[]> 
       activeUrl = httpUrl;
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 4000);
-      res = await fetch(httpUrl, {
+      res = await scanFetch(httpUrl, {
         signal: controller.signal,
         redirect: "follow",
         headers: { "User-Agent": "FliboRecon/2.0" },
@@ -245,7 +246,7 @@ export async function runHttpScan(options: HttpScanOptions): Promise<Finding[]> 
   // 5. Probe Recon Endpoints (/robots.txt)
   try {
     options.onLog(`[TechFingerprint] Probing ${activeUrl}/robots.txt...`);
-    const robotsRes = await fetch(`${activeUrl}/robots.txt`, {
+    const robotsRes = await scanFetch(`${activeUrl}/robots.txt`, {
       headers: { "User-Agent": "FliboRecon/2.0" },
     }).catch(() => null);
 

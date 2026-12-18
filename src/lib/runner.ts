@@ -1,247 +1,181 @@
-import type { Scan, ScanAgent } from "./types";
-import { getScan, updateScan } from "./store";
-import { api } from "./api";
-import { findingsFor, logLineFor } from "./mock";
+import type { Scan } from "./types";
+import { getScan, updateScan, upsertScan } from "./store";
+import { api, ApiRequestError, type ScanEvent } from "./api";
 
-const activeStreams = new Map<string, () => void>();
-const intervals = new Map<string, ReturnType<typeof setInterval>>();
+/**
+ * Live scan feed. While a scan runs, the client polls the server's event log
+ * (`/api/scans/:id/events?after=<cursor>`) and applies new log lines, progress
+ * updates and agent transitions. Polling, rather than a long-lived stream,
+ * works the same on a laptop and on serverless platforms that cap request
+ * duration. Every value shown comes from the real engine — there is no
+ * simulated fallback.
+ */
 
-// Per-scan pending log batches — flushed at most every 400ms to reduce re-renders
-const pendingLogs = new Map<string, { agentId: string; lines: string[] }[]>();
-const logFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+interface Poller {
+  cursor: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  failures: number;
+  stopped: boolean;
+}
 
-function enqueueLogs(scanId: string, agentId: string, line: string) {
-  if (!pendingLogs.has(scanId)) pendingLogs.set(scanId, []);
-  const batch = pendingLogs.get(scanId)!;
-  const existing = batch.find((b) => b.agentId === agentId);
-  if (existing) {
-    existing.lines.push(line);
-  } else {
-    batch.push({ agentId, lines: [line] });
-  }
+const pollers = new Map<string, Poller>();
+const RUNNING_INTERVAL = 1000;
+const PAUSED_INTERVAL = 4000;
+const QUEUED_INTERVAL = 3000;
+const MAX_BACKOFF = 15000;
 
-  if (!logFlushTimers.has(scanId)) {
-    logFlushTimers.set(
-      scanId,
-      setTimeout(() => {
-        flushLogs(scanId);
-      }, 350)
-    );
+async function refetch(scanId: string) {
+  try {
+    upsertScan(await api.getScan(scanId));
+  } catch {
+    // keep what we have
   }
 }
 
-function flushLogs(scanId: string) {
-  logFlushTimers.delete(scanId);
-  const batch = pendingLogs.get(scanId);
-  if (!batch || batch.length === 0) return;
-  pendingLogs.set(scanId, []);
+function applyEvents(scanId: string, events: ScanEvent[]): boolean {
+  let needsRefetch = false;
+  const scan = getScan(scanId);
+  if (!scan || events.length === 0) return false;
+
+  const logs = new Map<string, string[]>();
+  const progress = new Map<string, number>();
+  const statuses = new Map<string, { status: string; error?: string }>();
+  let scanStatus: { status?: string; paused?: boolean } | null = null;
+
+  for (const e of events) {
+    const d = e.data;
+    const agentId = typeof d.agentId === "string" ? d.agentId : "";
+    if (e.type === "log" && agentId && typeof d.line === "string") {
+      logs.set(agentId, [...(logs.get(agentId) ?? []), d.line]);
+    } else if (e.type === "progress" && agentId && typeof d.progress === "number") {
+      progress.set(agentId, d.progress);
+    } else if (e.type === "agent" && agentId && typeof d.status === "string") {
+      statuses.set(agentId, {
+        status: d.status,
+        ...(typeof d.error === "string" ? { error: d.error } : {}),
+      });
+      if (d.status === "complete" || d.status === "failed") needsRefetch = true;
+    } else if (e.type === "findings") {
+      needsRefetch = true;
+    } else if (e.type === "status") {
+      scanStatus = {
+        ...(scanStatus ?? {}),
+        ...(d.status ? { status: d.status } : {}),
+        ...(typeof d.paused === "boolean" ? { paused: d.paused } : {}),
+      };
+    }
+  }
 
   updateScan(scanId, (s) => ({
     ...s,
+    ...(scanStatus?.status ? { status: scanStatus.status as Scan["status"] } : {}),
+    ...(scanStatus && typeof scanStatus.paused === "boolean" ? { paused: scanStatus.paused } : {}),
     agents: s.agents.map((a) => {
-      const entry = batch.find((b) => b.agentId === a.id);
-      if (!entry) return a;
-      return { ...a, logs: [...a.logs, ...entry.lines].slice(-200) };
+      // Finished agents already carry their persisted logs; don't replay them.
+      const finished = a.status === "complete" || a.status === "failed";
+      const st = statuses.get(a.id);
+      const next = { ...a };
+      if (!finished || st?.status === "running") {
+        const l = logs.get(a.id);
+        if (l) next.logs = [...a.logs, ...l].slice(-300);
+        const p = progress.get(a.id);
+        if (p !== undefined) next.progress = p;
+      }
+      if (st) {
+        next.status = st.status as typeof a.status;
+        if (st.status === "complete") next.progress = 100;
+        if (st.error) next.error = st.error;
+      }
+      return next;
     }),
   }));
+
+  return (
+    needsRefetch ||
+    !!(scanStatus?.status && scanStatus.status !== "running" && scanStatus.status !== "queued")
+  );
 }
 
-export function ensureRunner(scanId: string) {
-  // If already streaming, no-op
-  if (activeStreams.has(scanId)) return;
+async function tick(scanId: string) {
+  const p = pollers.get(scanId);
+  if (!p || p.stopped) return;
+  try {
+    const res = await api.getScanEvents(scanId, p.cursor);
+    if (p.stopped) return;
+    p.failures = 0;
+    p.cursor = res.cursor;
+    const refetchNeeded = applyEvents(scanId, res.events);
 
-  // 1. Attempt Real Backend Server-Sent Events stream
-  if (typeof window !== "undefined" && "EventSource" in window) {
-    let hasReceivedBackendEvent = false;
-
-    const unsubscribe = api.subscribeScanEvents(scanId, {
-      onSnapshot(scan) {
-        hasReceivedBackendEvent = true;
-        // stop fallback interval if backend is active
-        stopFallbackInterval(scanId);
-        updateScan(scanId, () => scan);
-      },
-      onLog(agentId, line) {
-        hasReceivedBackendEvent = true;
-        stopFallbackInterval(scanId);
-        enqueueLogs(scanId, agentId, line);
-      },
-      onProgress(agentId, progress) {
-        hasReceivedBackendEvent = true;
-        stopFallbackInterval(scanId);
-        updateScan(scanId, (s) => ({
-          ...s,
-          agents: s.agents.map((a) => (a.id === agentId ? { ...a, progress } : a)),
-        }));
-      },
-      onAgentComplete(agentId, status) {
-        hasReceivedBackendEvent = true;
-        stopFallbackInterval(scanId);
-        // Refresh scan to get newly discovered findings
-        api.getScan(scanId).then((full) => {
-          if (full) updateScan(scanId, () => full);
-        }).catch(() => {});
-      },
-      onScanComplete(status) {
-        stopRunner(scanId);
-        api.getScan(scanId).then((full) => {
-          if (full) updateScan(scanId, () => full);
-        }).catch(() => {});
-      },
-      onStatusChange(data) {
-        updateScan(scanId, (s) => ({
-          ...s,
-          paused: data.paused !== undefined ? data.paused : s.paused,
-          status: data.status !== undefined ? (data.status as any) : s.status,
-        }));
-      },
-      onError() {
-        if (!hasReceivedBackendEvent) {
-          startFallbackInterval(scanId);
-        }
-      },
-    });
-
-    activeStreams.set(scanId, unsubscribe);
-
-    // Fallback safeguard: only start if backend is completely silent/unresponsive after 2.8s
-    setTimeout(() => {
-      if (!hasReceivedBackendEvent && activeStreams.has(scanId)) {
-        startFallbackInterval(scanId);
-      }
-    }, 2800);
-  } else {
-    startFallbackInterval(scanId);
+    if (res.status === "queued") {
+      // Waiting for an earlier host of the same launch to finish.
+      updateScan(scanId, (s) => (s.status === "queued" ? s : { ...s, status: "queued" }));
+      schedule(scanId, QUEUED_INTERVAL);
+      return;
+    }
+    if (res.status !== "running") {
+      await refetch(scanId);
+      stopRunner(scanId);
+      return;
+    }
+    if (refetchNeeded) await refetch(scanId);
+    updateScan(scanId, (s) => (s.paused === res.paused ? s : { ...s, paused: res.paused }));
+    schedule(scanId, res.paused ? PAUSED_INTERVAL : RUNNING_INTERVAL);
+  } catch (err) {
+    if (err instanceof ApiRequestError && (err.status === 404 || err.status === 401)) {
+      stopRunner(scanId);
+      return;
+    }
+    p.failures++;
+    schedule(scanId, Math.min(MAX_BACKOFF, RUNNING_INTERVAL * 2 ** p.failures));
   }
+}
+
+function schedule(scanId: string, ms: number) {
+  const p = pollers.get(scanId);
+  if (!p || p.stopped) return;
+  p.timer = setTimeout(() => void tick(scanId), ms);
+}
+
+/** Start following a running scan (idempotent). */
+export function ensureRunner(scanId: string) {
+  if (typeof window === "undefined" || pollers.has(scanId)) return;
+  pollers.set(scanId, { cursor: 0, timer: null, failures: 0, stopped: false });
+  void tick(scanId);
 }
 
 export function stopRunner(scanId: string) {
-  const unsub = activeStreams.get(scanId);
-  if (unsub) {
-    unsub();
-    activeStreams.delete(scanId);
-  }
-  stopFallbackInterval(scanId);
-  // Flush any remaining batched logs before stopping
-  flushLogs(scanId);
-  const timer = logFlushTimers.get(scanId);
-  if (timer) {
-    clearTimeout(timer);
-    logFlushTimers.delete(scanId);
-  }
-  pendingLogs.delete(scanId);
+  const p = pollers.get(scanId);
+  if (!p) return;
+  p.stopped = true;
+  if (p.timer) clearTimeout(p.timer);
+  pollers.delete(scanId);
 }
 
-function startFallbackInterval(scanId: string) {
-  if (intervals.has(scanId)) return;
-  // Calm, steady 380ms cadence so the scanner takes it slow, smooth and NEVER freezes the browser
-  const iv = setInterval(() => tickFallback(scanId), 380);
-  intervals.set(scanId, iv);
-  tickFallback(scanId);
-}
-
-function stopFallbackInterval(scanId: string) {
-  const iv = intervals.get(scanId);
-  if (iv) {
-    clearInterval(iv);
-    intervals.delete(scanId);
-  }
-}
-
-function tickFallback(scanId: string) {
-  const scan = getScan(scanId);
-  if (!scan) return stopFallbackInterval(scanId);
-  if (scan.status !== "running") return stopFallbackInterval(scanId);
-  if (scan.paused) return;
-
-  updateScan(scanId, (s) => {
-    if (s.paused) return s;
-    const agents: ScanAgent[] = s.agents.map((a) => ({ ...a, logs: [...a.logs] }));
-
-    const running = agents.find((a) => a.status === "running");
-    if (running) {
-      // 4 smooth steps per module (~1.5s total per agent): 0% -> 28% -> 60% -> 90% -> 100%
-      const increment = 26 + Math.floor(Math.random() * 8);
-      running.progress = Math.min(100, running.progress + increment);
-
-      running.logs = [...running.logs, logLineFor(running.id, s.target, running.progress)].slice(-100);
-
-      if (running.progress >= 100) {
-        running.status = "complete";
-        running.progress = 100;
-        s.findings = [...s.findings, ...findingsFor(running.id, s.target)];
-      }
-    }
-
-    if (!agents.some((a) => a.status === "running")) {
-      const next = agents.find((a) => a.status === "queued");
-      if (next) {
-        next.status = "running";
-        next.progress = 8;
-        next.logs = [...next.logs, logLineFor(next.id, s.target, 0)];
-      }
-    }
-
-    const done = agents.every((a) => a.status === "complete" || a.status === "failed");
-    const next: Scan = { ...s, agents };
-    if (done) {
-      next.status = agents.some((a) => a.status === "failed") ? "partial" : "complete";
-      next.finishedAt = Date.now();
-      stopFallbackInterval(scanId);
-    }
-    return next;
-  });
-}
-
-export function retryAgent(scanId: string, agentId: string) {
-  // Sync with backend
-  api.retryAgent(scanId, agentId).catch(() => {});
-
-  updateScan(scanId, (s) => ({
-    ...s,
-    status: "running",
-    paused: false,
-    agents: s.agents.map((a) =>
-      a.id === agentId
-        ? {
-            ...a,
-            status: "queued",
-            progress: 0,
-            error: undefined,
-            logs: [...a.logs, `[${new Date().toTimeString().slice(0, 8)}] Retry requested — agent requeued`],
-          }
-        : a
-    ),
-  }));
+export async function retryAgent(scanId: string, agentId: string) {
+  upsertScan(await api.retryAgent(scanId, agentId));
   ensureRunner(scanId);
 }
 
-export function cancelScan(scanId: string) {
+/** `withQueued`: also cancel the launch's hosts that haven't started yet. */
+export async function cancelScan(scanId: string, withQueued = false) {
   stopRunner(scanId);
-  api.cancelScan(scanId).catch(() => {});
-
-  updateScan(scanId, (s) => ({
-    ...s,
-    status: "cancelled",
-    paused: false,
-    finishedAt: Date.now(),
-    agents: s.agents.map((a) =>
-      a.status === "running" || a.status === "queued" ? { ...a, status: "failed", error: "Cancelled by operator" } : a
-    ),
-  }));
+  upsertScan(await api.cancelScan(scanId, withQueued));
 }
 
-export function togglePause(scanId: string) {
+export async function togglePause(scanId: string) {
   const scan = getScan(scanId);
   const nextPaused = !scan?.paused;
-  if (nextPaused) {
-    api.pauseScan(scanId).catch(() => {});
-  } else {
-    api.resumeScan(scanId).catch(() => {});
-  }
   updateScan(scanId, (s) => ({ ...s, paused: nextPaused }));
+  try {
+    if (nextPaused) await api.pauseScan(scanId);
+    else await api.resumeScan(scanId);
+  } catch (err) {
+    updateScan(scanId, (s) => ({ ...s, paused: !nextPaused }));
+    throw err;
+  }
 }
 
+/** Rough remaining-time estimate from agent progress (display only). */
 export function etaSeconds(scan: Scan): number | null {
   const remaining = scan.agents
     .filter((a) => a.status === "running" || a.status === "queued")

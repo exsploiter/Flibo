@@ -10,7 +10,9 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { deleteScan, togglePin, useScans } from "@/lib/store";
+import { deleteScan, rerunScan, togglePin, useScans } from "@/lib/store";
+import { ensureRunner } from "@/lib/runner";
+import { attempt } from "@/lib/notify";
 import { countBySeverity } from "@/lib/synthesis";
 import type { ScanStatus } from "@/lib/types";
 import { EmptyState, ScanStatusPill, SeverityBadge } from "@/components/ui-bits";
@@ -35,6 +37,7 @@ export const Route = createFileRoute("/history")({
 const STATUS_FILTERS: { id: "all" | ScanStatus; label: string }[] = [
   { id: "all", label: "All" },
   { id: "running", label: "Running" },
+  { id: "queued", label: "Queued" },
   { id: "complete", label: "Complete" },
   { id: "partial", label: "Partial" },
   { id: "cancelled", label: "Cancelled" },
@@ -62,24 +65,15 @@ function HistoryPage() {
     [scans, q, status],
   );
 
-  function reRun(s: (typeof scans)[number]) {
-    const newId = `scan-${Date.now()}`;
-    import("@/lib/store").then(({ addScan }) => {
-      addScan({
-        ...s,
-        id: newId,
-        name: `${s.name} (re-run)`,
-        status: "running",
-        paused: false,
-        createdAt: Date.now(),
-        finishedAt: undefined,
-        findings: [],
-        agents: s.agents.map((a, i) => ({ ...a, status: i === 0 ? "running" : "queued", progress: 0, logs: [], error: undefined })),
-      });
-      import("@/lib/runner").then(({ ensureRunner }) => ensureRunner(newId));
+  async function reRun(s: (typeof scans)[number]) {
+    try {
+      const created = await rerunScan(s);
+      ensureRunner(created.id);
       toast.success("Re-running with same config");
-      void navigate({ to: "/scan/$id", params: { id: newId } });
-    });
+      void navigate({ to: "/scan/$id", params: { id: created.id } });
+    } catch (err) {
+      toast.error("Re-run refused", { description: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   return (
@@ -150,6 +144,16 @@ function HistoryPage() {
                       </div>
                       <div className="mt-0.5 flex items-center gap-2">
                         <span className="font-mono text-[11px] text-muted-foreground">{s.target}</span>
+                        {s.diff && (s.diff.newCount > 0 || s.diff.resolvedCount > 0) && (
+                          <span
+                            className="font-mono text-[10px]"
+                            title="Compared with the previous scan of this target"
+                          >
+                            {s.diff.newCount > 0 && <span className="text-high">+{s.diff.newCount} new</span>}
+                            {s.diff.newCount > 0 && s.diff.resolvedCount > 0 && <span className="text-muted-foreground"> · </span>}
+                            {s.diff.resolvedCount > 0 && <span className="text-low">{s.diff.resolvedCount} resolved</span>}
+                          </span>
+                        )}
                         {s.tags.slice(0, 3).map((t) => (
                           <span key={t} className="rounded border border-border/50 px-1 font-mono text-[10px] text-muted-foreground">
                             #{t}
@@ -190,7 +194,7 @@ function HistoryPage() {
                           className="size-8 rounded-lg"
                           aria-label="Pin scan"
                           onClick={() => {
-                            togglePin(s.id);
+                            attempt(togglePin(s.id));
                             toast.success(s.pinned ? "Unpinned" : "Pinned");
                           }}
                         >
@@ -203,7 +207,7 @@ function HistoryPage() {
                           aria-label="Delete scan"
                           onClick={() => {
                             if (confirm(`Delete "${s.name}" from history?`)) {
-                              deleteScan(s.id);
+                              attempt(deleteScan(s.id), "Delete failed");
                               toast.success("Scan deleted");
                             }
                           }}

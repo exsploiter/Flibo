@@ -1,3 +1,4 @@
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface CloudReconResult {
@@ -7,7 +8,8 @@ export interface CloudReconResult {
 
 export async function runCloudRecon(
   target: string,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<CloudReconResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -28,9 +30,10 @@ export async function runCloudRecon(
     `http://${nameBase}-backup.s3.amazonaws.com`,
   ];
 
-  for (const bUrl of s3Buckets) {
+  for (const [i, bUrl] of s3Buckets.entries()) {
+    onProgress(10 + Math.round((i / s3Buckets.length) * 85));
     try {
-      const res = await fetch(bUrl, {
+      const res = await scanFetch(bUrl, {
         method: "GET",
         signal: AbortSignal.timeout(2500),
       });
@@ -49,7 +52,7 @@ export async function runCloudRecon(
             tags: ["cloud", "aws", "s3", "storage", "leak"],
             mitreTechnique: "T1530 - Data from Cloud Storage Object",
             confidence: 100,
-            compliance: { cis: "2.1.5", owasp: "A01:2021-Broken Access Control" },
+            compliance: { owasp: "A01:2021-Broken Access Control" },
             note: "Enforce S3 Block Public Access (BPA) and lock bucket ACLs.",
           });
         }

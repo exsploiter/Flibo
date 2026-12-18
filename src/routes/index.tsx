@@ -22,7 +22,7 @@ import {
 import { useScans } from "@/lib/store";
 import { aggregateProgress, countBySeverity, riskScore, synthesizeVectors } from "@/lib/synthesis";
 import { SEVERITY_ORDER, type Scan, type Severity, type Finding } from "@/lib/types";
-import { AGENTS } from "@/lib/mock";
+import { AGENTS } from "@/lib/agents";
 import { useMounted } from "@/lib/hooks";
 
 export const Route = createFileRoute("/")({

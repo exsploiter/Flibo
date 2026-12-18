@@ -16,7 +16,9 @@ export function countFindingsBySeverity(findings: Finding[]): Record<Severity, n
   return counts;
 }
 
-export function computeRiskScore(findings: Finding[]): number {
+export function computeRiskScore(all: Finding[]): number {
+  // Findings triaged as false positive or fixed no longer contribute risk.
+  const findings = all.filter((f) => f.triageStatus !== "false_positive" && f.triageStatus !== "remediated");
   if (findings.length === 0) return 0;
   const counts = countFindingsBySeverity(findings);
 
@@ -214,18 +216,4 @@ export function generateAttackChainGraph(target: string, findings: Finding[]): A
   }
 
   return { nodes, edges };
-}
-
-export function computeHistoricalDelta(
-  currentFindings: Finding[],
-  previousFindings: Finding[]
-): { newFindings: Finding[]; resolvedFindings: Finding[]; persistingFindings: Finding[] } {
-  const prevTitles = new Set(previousFindings.map((f) => f.title));
-  const currTitles = new Set(currentFindings.map((f) => f.title));
-
-  const newFindings = currentFindings.filter((f) => !prevTitles.has(f.title)).map((f) => ({ ...f, delta: "new" as const }));
-  const persistingFindings = currentFindings.filter((f) => prevTitles.has(f.title)).map((f) => ({ ...f, delta: "persisting" as const }));
-  const resolvedFindings = previousFindings.filter((f) => !currTitles.has(f.title)).map((f) => ({ ...f, delta: "resolved" as const }));
-
-  return { newFindings, resolvedFindings, persistingFindings };
 }

@@ -1,4 +1,5 @@
-import * as dns from "node:dns/promises";
+import { resolveRecords } from "../net";
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface TakeoverResult {
@@ -17,7 +18,8 @@ const TAKEOVER_FINGERPRINTS = [
 
 export async function runSubdomainTakeover(
   subdomains: string[],
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<TakeoverResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -29,9 +31,11 @@ export async function runSubdomainTakeover(
 
   emit(`[takeover] Evaluating ${subdomains.length} hostnames for dangling CNAME takeovers`);
 
-  for (const host of subdomains.slice(0, 20)) {
+  const hosts = subdomains.slice(0, 20);
+  for (const [i, host] of hosts.entries()) {
+    onProgress(10 + Math.round((i / hosts.length) * 85));
     try {
-      const cnames = await dns.resolveCname(host).catch(() => []);
+      const cnames = await resolveRecords<string>(host, "CNAME").catch(() => []);
       for (const cname of cnames) {
         for (const fp of TAKEOVER_FINGERPRINTS) {
           if (cname.toLowerCase().includes(fp.cnamePattern)) {
@@ -39,7 +43,7 @@ export async function runSubdomainTakeover(
 
             // Probe HTTP to verify orphaned service
             try {
-              const res = await fetch(`http://${host}`, { signal: AbortSignal.timeout(3000) });
+              const res = await scanFetch(`http://${host}`, { signal: AbortSignal.timeout(3000) });
               const body = await res.text();
               if (body.includes(fp.errorSignature)) {
                 emit(`[takeover] CRITICAL: Subdomain takeover confirmed on ${host}!`);

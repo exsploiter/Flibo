@@ -1,411 +1,851 @@
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { serverConfig, serverMode } from "./config";
+import { ApiError, forgetToken, requireUser, type AuthUser } from "./auth";
 import {
-  createScan,
-  deleteScanById,
-  enforceRetention,
-  getScanById,
-  getSettings,
-  getTargetHistory,
-  listScans,
-  updateScanById,
-  updateSettings,
-} from "./db";
-import { scanEngine } from "./engine";
-import { computeRiskScore, countFindingsBySeverity, synthesizeAttackVectors } from "./scanner/synthesis";
+  assertWithinLimits,
+  checkDomainTxt,
+  isValidDomain,
+  newVerificationToken,
+  normalizeHost,
+  verificationRecordName,
+  VERIFY_RECORD_PREFIX,
+} from "./guard";
+import { getStore, type StoredScan } from "./store";
+import { background, kickIfStalled, promoteQueued, runScanStep, scheduleStep } from "./worker";
+import { createScans } from "./launch";
+import { scanToSarif } from "./reports/sarif";
+import { scanToPdf } from "./reports/pdf";
+import { buildInventory } from "./assets";
+import { buildCompliance } from "../lib/compliance";
+import { reportError } from "./monitoring";
+import { openApiSpec } from "./openapi";
+import {
+  consumeRequest,
+  generateToken,
+  publicToken,
+  rateLimitPerMinute,
+  tokenDenial,
+  type StoredApiToken,
+  type TokenScope,
+} from "./tokens";
+import { aiEnabled, explainFinding, summarizeScan } from "./ai";
+import {
+  configuredChannels,
+  deliver,
+  testPayload,
+  validateDiscordUrl,
+  validateSlackUrl,
+  validateWebhookUrl,
+} from "./alerts";
+import {
+  allowedIntervals,
+  createMonitor,
+  launchMonitorRun,
+  publicMonitor,
+  runDueMonitors,
+  updateMonitor,
+  type MonitorInput,
+} from "./monitors";
+import {
+  computeRiskScore,
+  countFindingsBySeverity,
+  synthesizeAttackVectors,
+} from "./scanner/synthesis";
 import type { AppSettings, Scan, ScanAgent } from "./types";
 import { parseTargets } from "../lib/detect";
 import { scanToCsv, scanToJson, scanToMarkdown } from "../lib/export";
-import { AGENTS } from "../lib/mock";
+import { AGENTS } from "../lib/agents";
 
 const startTime = Date.now();
 
-function jsonResponse(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
+const BASE_HEADERS: Record<string, string> = {
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+};
+
+function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      ...headers,
-    },
+    headers: { "Content-Type": "application/json; charset=utf-8", ...BASE_HEADERS, ...headers },
   });
 }
 
-function textResponse(text: string, contentType = "text/plain", status = 200, headers: Record<string, string> = {}): Response {
-  return new Response(text, {
-    status,
-    headers: {
-      "Content-Type": contentType,
-      "Access-Control-Allow-Origin": "*",
-      ...headers,
-    },
+function text(body: string, contentType: string, headers: Record<string, string> = {}): Response {
+  return new Response(body, {
+    status: 200,
+    headers: { "Content-Type": contentType, ...BASE_HEADERS, ...headers },
   });
+}
+
+async function readJson<T>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new ApiError(400, "Invalid JSON body", "bad_request");
+  }
+}
+
+/**
+ * Per-user daily cap on AI calls in the public demo, so a public URL can't
+ * drain the operator's LLM quota. Uses the shared cache as a counter; a lost
+ * increment under heavy concurrency only lets one or two extra calls through.
+ */
+async function consumeAiQuota(userId: string): Promise<void> {
+  if (!aiEnabled()) throw new ApiError(503, "AI analysis isn't configured on this server", "ai_disabled");
+  if (!serverConfig.publicMode) return;
+  const store = getStore();
+  const key = `ai-quota:${userId}:${new Date().toISOString().slice(0, 10)}`;
+  const used = (await store.getCache<number>(key)) ?? 0;
+  const max = serverConfig.limits.maxAiPerDay;
+  if (used >= max) throw new ApiError(429, `Daily AI limit reached (${max} per day in the public demo)`, "rate_limited");
+  await store.setCache(key, used + 1, 26 * 3_600_000);
+}
+
+function publicScan(s: StoredScan): Scan {
+  const { userId: _u, leaseOwner: _o, leaseUntil: _l, ...rest } = s;
+  return rest;
+}
+
+const MASK = "••••";
+
+/** Anyone holding a Slack or Discord webhook URL can post to that channel: keep only a hint. */
+function maskUrl(url: string | undefined): string {
+  if (!url) return "";
+  const u = url.replace(/^(https:\/\/[^/]+\/[^/]+\/[^/]+\/).*$/, "$1");
+  return `${u}${MASK}${url.slice(-4)}`;
+}
+
+/** Mask secrets before they leave the server. */
+function maskSettings(s: AppSettings): AppSettings {
+  const key = s.cveApiKey;
+  return {
+    ...s,
+    cveApiKey: key ? `${MASK}${key.slice(-4)}` : "",
+    slackWebhookUrl: maskUrl(s.slackWebhookUrl),
+    discordWebhookUrl: maskUrl(s.discordWebhookUrl),
+    webhookSecret: s.webhookSecret ? "set" : "",
+  };
+}
+
+/** A masked value echoed back means "unchanged". */
+const isMasked = (v: string) => v.includes(MASK);
+
+function cleanSettingsInput(body: Partial<AppSettings>): Partial<AppSettings> {
+  const out: Partial<AppSettings> = {};
+  const str = (v: unknown, max = 200) => (typeof v === "string" ? v.slice(0, max) : undefined);
+  const bool = (v: unknown) => (typeof v === "boolean" ? v : undefined);
+  if (typeof body.cveApiKey === "string" && !isMasked(body.cveApiKey))
+    out.cveApiKey = body.cveApiKey.slice(0, 200);
+  for (const k of [
+    "notifyEmailTo",
+    "defaultProfile",
+    "retentionDays",
+    "operatorName",
+    "clientName",
+    "engagementName",
+  ] as const) {
+    const v = str(body[k]);
+    if (v !== undefined) out[k] = v;
+  }
+  for (const k of ["notifyInApp", "notifyEmail"] as const) {
+    const v = bool(body[k]);
+    if (v !== undefined) out[k] = v;
+  }
+  // The nmap backend receives scan requests from the server: local operators only.
+  if (!serverConfig.publicMode) {
+    const n = str(body.nmapBackendUrl, 500);
+    if (n !== undefined) out.nmapBackendUrl = n;
+  }
+  // Alert URLs are validated here and delivered through the egress guard (see alerts.ts).
+  const urls = [
+    ["slackWebhookUrl", validateSlackUrl],
+    ["discordWebhookUrl", validateDiscordUrl],
+    ["webhookUrl", validateWebhookUrl],
+  ] as const;
+  for (const [k, validate] of urls) {
+    const v = str(body[k], 500)?.trim();
+    if (v === undefined || isMasked(v)) continue;
+    const problem = validate(v);
+    if (problem) throw new ApiError(400, problem, "invalid_url");
+    out[k] = v;
+  }
+  return out;
+}
+
+const newWebhookSecret = () => `whsec_${randomBytes(24).toString("base64url")}`;
+
+/** Accept the scheduler's credentials: CRON_SECRET (Vercel Cron, pg_cron) or the worker secret. */
+function isSchedulerRequest(request: Request): boolean {
+  const auth = request.headers.get("authorization") ?? "";
+  const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+  const cron = serverConfig.cronSecret;
+  if (cron && bearer && safeEqual(bearer, cron)) return true;
+  const worker = request.headers.get("x-flibo-worker") ?? "";
+  return !!worker && safeEqual(worker, serverConfig.workerSecret);
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+class RateLimitedError extends ApiError {
+  constructor(public retryAfter: number) {
+    super(429, `Too many requests for this API token (limit ${rateLimitPerMinute()} per minute)`, "rate_limited");
+  }
+}
+
+/** Token requests: endpoint allowlist, scope, and per-token rate limit. */
+function checkTokenAccess(user: AuthUser, method: string, pathname: string): void {
+  if (user.via !== "token") return;
+  const denied = tokenDenial(method, pathname, user.scopes ?? []);
+  if (denied) throw new ApiError(403, denied, "token_forbidden");
+  const wait = consumeRequest(user.tokenId!);
+  if (wait !== null) throw new RateLimitedError(wait);
+}
+
+const TOKEN_EXPIRY_DAYS = [7, 30, 90, 365];
+
+async function createApiToken(user: AuthUser, body: { name?: unknown; scopes?: unknown; expiresInDays?: unknown }) {
+  const store = getStore();
+  const name = String(body.name ?? "").trim().slice(0, 60);
+  if (!name) throw new ApiError(400, "Give the token a name, e.g. \"CI pipeline\"", "invalid_request");
+  const scopes: TokenScope[] = Array.isArray(body.scopes) && body.scopes.includes("write") ? ["read", "write"] : ["read"];
+  // Public deployments: tokens must expire. Locally, "never" is allowed.
+  const days = body.expiresInDays === null || body.expiresInDays === undefined ? null : Number(body.expiresInDays);
+  if (days === null ? serverConfig.publicMode : !TOKEN_EXPIRY_DAYS.includes(days))
+    throw new ApiError(
+      400,
+      `Choose an expiry of ${TOKEN_EXPIRY_DAYS.join(", ")} days${serverConfig.publicMode ? "" : ", or never"}`,
+      "invalid_request",
+    );
+  const existing = await store.listTokens(user.id);
+  const max = serverConfig.limits.maxTokensPerUser;
+  if (existing.length >= max) throw new ApiError(400, `You can have up to ${max} API tokens`, "too_many_tokens");
+
+  const now = Date.now();
+  const { token, prefix, hash } = generateToken();
+  const stored: StoredApiToken = {
+    id: `tok-${now.toString(36)}-${randomBytes(3).toString("hex")}`,
+    userId: user.id,
+    name,
+    prefix,
+    hash,
+    scopes,
+    createdAt: now,
+    expiresAt: days === null ? null : now + days * 86_400_000,
+  };
+  await store.insertToken(stored);
+  return { ...publicToken(stored), token };
+}
+
+async function ownedScan(user: AuthUser, id: string): Promise<StoredScan> {
+  const scan = await getStore().getScan(id);
+  // Same response for "missing" and "not yours" — don't leak existence.
+  if (!scan || scan.userId !== user.id) throw new ApiError(404, "Scan not found", "not_found");
+  return scan;
 }
 
 export async function handleApiRequest(request: Request): Promise<Response> {
+  try {
+    return await route(request);
+  } catch (err) {
+    if (err instanceof RateLimitedError)
+      return json({ error: err.message, code: err.code }, 429, { "Retry-After": String(err.retryAfter) });
+    if (err instanceof ApiError) return json({ error: err.message, code: err.code }, err.status);
+    console.error("[api] unhandled error:", err);
+    reportError(err, {
+      url: request.url,
+      method: request.method,
+      tags: { source: "api", route: routeLabel(new URL(request.url).pathname) },
+    });
+    return json({ error: "Internal server error", code: "internal" }, 500);
+  }
+}
+
+/** Path with ids replaced, so Sentry groups "/api/scans/abc/export" and "/api/scans/def/export" together. */
+export function routeLabel(pathname: string): string {
+  return pathname
+    .split("/")
+    .map((seg, i, all) => {
+      const parent = all[i - 1];
+      if (i >= 3 && ["scans", "monitors", "tokens", "domains", "findings", "agents"].includes(parent ?? "")) return ":id";
+      return seg;
+    })
+    .join("/");
+}
+
+async function route(request: Request): Promise<Response> {
   const url = new URL(request.url);
-  const pathname = url.pathname;
+  const { pathname } = url;
   const method = request.method.toUpperCase();
+  const origin = url.origin;
+  const store = getStore();
 
-  if (method === "OPTIONS") {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-      },
-    });
-  }
+  if (method === "OPTIONS") return new Response(null, { status: 204 });
 
-  // 1. Health check
+  // ---------- public, unauthenticated ----------
+
   if (pathname === "/api/health" && method === "GET") {
-    const memory = process.memoryUsage();
-    const scans = listScans();
-    const active = scans.filter((s) => s.status === "running").length;
-    return jsonResponse({
+    return json({
       status: "ok",
+      mode: serverMode(),
+      store: store.kind,
       uptime: Math.round((Date.now() - startTime) / 1000),
-      activeScans: active,
-      totalScans: scans.length,
-      memoryUsageMb: Math.round(memory.heapUsed / 1024 / 1024),
-      nodeVersion: process.version,
-      dbType: "json-store",
+      activeScans: await store.countRunning().catch(() => -1),
     });
   }
 
-  // 2. Settings
+  if (pathname === "/api/config" && method === "GET") {
+    return json({
+      mode: serverMode(),
+      demoTargets: serverConfig.publicMode ? serverConfig.demoTargets : [],
+      limits: serverConfig.publicMode ? serverConfig.limits : null,
+      verifyRecordPrefix: VERIFY_RECORD_PREFIX,
+      agents: AGENTS,
+      ai: aiEnabled(),
+      monitorIntervals: allowedIntervals(),
+    });
+  }
+
+  if (pathname === "/api/openapi.json" && method === "GET") {
+    return json(openApiSpec(origin), 200, { "Cache-Control": "public, max-age=300" });
+  }
+
+  if (pathname === "/api/targets/parse" && method === "POST") {
+    const body = await readJson<{ text?: string }>(request);
+    return json({ targets: parseTargets(String(body.text ?? "").slice(0, 20_000)) });
+  }
+
+  // Internal step-chaining endpoint (called by the worker itself).
+  const stepMatch = pathname.match(/^\/api\/internal\/scans\/([^/]+)\/step$/);
+  if (stepMatch && method === "POST") {
+    const secret = request.headers.get("x-flibo-worker") ?? "";
+    if (!safeEqual(secret, serverConfig.workerSecret))
+      throw new ApiError(403, "Forbidden", "forbidden");
+    background(runScanStep(decodeURIComponent(stepMatch[1] ?? ""), origin));
+    return json({ accepted: true }, 202);
+  }
+
+  // Scheduler tick: launch every due monitor. GET for Vercel Cron, POST for pg_net and others.
+  if (pathname === "/api/internal/cron" && (method === "GET" || method === "POST")) {
+    if (!isSchedulerRequest(request)) throw new ApiError(401, "Unauthorized", "unauthorized");
+    return json(await runDueMonitors(origin));
+  }
+
+  // ---------- authenticated ----------
+
+  const user = await requireUser(request);
+  checkTokenAccess(user, method, pathname);
+
+  if (pathname === "/api/me" && method === "GET") {
+    return json({
+      id: user.id,
+      isAnonymous: user.isAnonymous,
+      email: user.email ?? null,
+      mode: serverMode(),
+      auth: user.via ?? "session",
+      ...(user.via === "token" ? { scopes: user.scopes } : {}),
+    });
+  }
+
+  // ---------- API tokens (browser session only: tokens can't manage tokens) ----------
+
+  if (pathname === "/api/tokens") {
+    if (method === "GET") return json((await store.listTokens(user.id)).map(publicToken));
+    if (method === "POST") return json(await createApiToken(user, await readJson(request)), 201);
+  }
+  const tokenMatch = pathname.match(/^\/api\/tokens\/([^/]+)$/);
+  if (tokenMatch && method === "DELETE") {
+    const removed = await store.deleteToken(user.id, decodeURIComponent(tokenMatch[1] ?? ""));
+    if (!removed) throw new ApiError(404, "Token not found", "not_found");
+    forgetToken(removed.hash);
+    return json({ success: true });
+  }
+
   if (pathname === "/api/settings") {
-    if (method === "GET") {
-      return jsonResponse(getSettings());
-    }
+    if (method === "GET") return json(maskSettings(await store.getSettings(user.id)));
     if (method === "PUT" || method === "PATCH") {
-      try {
-        const body = (await request.json()) as Partial<AppSettings>;
-        const updated = updateSettings(body);
-        return jsonResponse(updated);
-      } catch (err) {
-        return jsonResponse({ error: "Invalid JSON payload" }, 400);
-      }
+      const body = await readJson<Partial<AppSettings>>(request);
+      const clean = cleanSettingsInput(body);
+      // A generic webhook gets a signing secret the first time one is configured.
+      if (clean.webhookUrl && !(await store.getSettings(user.id)).webhookSecret)
+        clean.webhookSecret = newWebhookSecret();
+      return json(maskSettings(await store.updateSettings(user.id, clean)));
     }
   }
 
-  // 3. Targets Parse & History
-  if (pathname === "/api/targets/parse" && method === "POST") {
-    try {
-      const body = (await request.json()) as { text?: string };
-      const parsed = parseTargets(body.text || "");
-      return jsonResponse({ targets: parsed });
-    } catch {
-      return jsonResponse({ error: "Invalid target parse payload" }, 400);
+  // ---------- alerts ----------
+
+  // Rotate the generic webhook's signing secret. The only time it is shown in full.
+  if (pathname === "/api/alerts/secret" && method === "POST") {
+    const secret = newWebhookSecret();
+    await store.updateSettings(user.id, { webhookSecret: secret });
+    return json({ webhookSecret: secret });
+  }
+
+  if (pathname === "/api/alerts/test" && method === "POST") {
+    const settings = await store.getSettings(user.id);
+    if (!configuredChannels(settings).length)
+      throw new ApiError(400, "Add a Slack, Discord or webhook URL first", "no_channels");
+    // Shares the AI counter's shape: a small per-day cap so the button can't be used to spam.
+    if (serverConfig.publicMode) {
+      const key = `alert-test:${user.id}:${new Date().toISOString().slice(0, 10)}`;
+      const used = (await store.getCache<number>(key)) ?? 0;
+      if (used >= 20) throw new ApiError(429, "Daily test-alert limit reached", "rate_limited");
+      await store.setCache(key, used + 1, 26 * 3_600_000);
+    }
+    return json(await deliver(settings, testPayload(serverConfig.publicUrl ?? origin)));
+  }
+
+  // ---------- asset inventory ----------
+
+  if (pathname === "/api/assets" && method === "GET") {
+    // Built from the most recent scans; finished ones only.
+    return json(buildInventory(await store.listScans(user.id, { limit: 200 })));
+  }
+
+  // ---------- compliance ----------
+
+  if (pathname === "/api/compliance" && method === "GET") {
+    // Latest finished scan of each host, mapped to framework controls.
+    return json(buildCompliance(await store.listScans(user.id, { limit: 200 })));
+  }
+
+  // ---------- monitors ----------
+
+  if (pathname === "/api/monitors") {
+    if (method === "GET") return json((await store.listMonitors(user.id)).map(publicMonitor));
+    if (method === "POST") {
+      const body = await readJson<MonitorInput>(request);
+      return json(publicMonitor(await createMonitor(user.id, body)), 201);
+    }
+  }
+
+  const monitorMatch = pathname.match(/^\/api\/monitors\/([^/]+)(\/run)?$/);
+  if (monitorMatch) {
+    const monitor = await store.getMonitor(decodeURIComponent(monitorMatch[1] ?? ""));
+    if (!monitor || monitor.userId !== user.id) throw new ApiError(404, "Monitor not found", "not_found");
+    if (monitorMatch[2] && method === "POST") {
+      const scans = await launchMonitorRun(monitor, origin);
+      return json({ scanIds: scans.map((s) => s.id) }, 201);
+    }
+    if (!monitorMatch[2] && method === "PATCH") {
+      const body = await readJson<MonitorInput>(request);
+      return json(publicMonitor(await updateMonitor(monitor, body)));
+    }
+    if (!monitorMatch[2] && method === "DELETE") {
+      await store.deleteMonitor(monitor.id);
+      return json({ success: true });
     }
   }
 
   if (pathname === "/api/targets/history" && method === "GET") {
-    return jsonResponse(getTargetHistory());
+    const scans = await store.listScans(user.id, { limit: 50 });
+    return json(
+      Array.from(new Set(scans.flatMap((s) => (s.targets?.length ? s.targets : [s.target])))).slice(
+        0,
+        30,
+      ),
+    );
   }
 
-  // 4. Data retention cleanup
   if (pathname === "/api/retention/cleanup" && method === "POST") {
-    const pruned = enforceRetention();
-    return jsonResponse({ prunedCount: pruned });
+    const settings = await store.getSettings(user.id);
+    const days = parseInt(settings.retentionDays, 10);
+    if (!Number.isFinite(days) || days <= 0) return json({ prunedCount: 0 });
+    return json({
+      prunedCount: await store.deleteScansBefore(user.id, Date.now() - days * 86_400_000),
+    });
   }
 
-  // 5. Scans Collection: GET /api/scans & POST /api/scans
+  // ---------- verified domains ----------
+
+  if (pathname === "/api/domains") {
+    if (method === "GET") {
+      const domains = await store.listDomains(user.id);
+      return json(domains.map((d) => ({ ...d, recordName: verificationRecordName(d.domain) })));
+    }
+    if (method === "POST") {
+      const body = await readJson<{ domain?: string }>(request);
+      const domain = normalizeHost(String(body.domain ?? ""));
+      if (!isValidDomain(domain))
+        throw new ApiError(400, "Enter a valid domain, e.g. example.com", "invalid_domain");
+      if (serverConfig.demoTargets.includes(domain))
+        throw new ApiError(400, "Demo targets don't need verification", "invalid_domain");
+      const existing = await store.listDomains(user.id);
+      if (existing.length >= 10 && !existing.some((d) => d.domain === domain)) {
+        throw new ApiError(400, "You can register up to 10 domains", "too_many_domains");
+      }
+      const d = await store.upsertDomain(user.id, domain, newVerificationToken());
+      return json({ ...d, recordName: verificationRecordName(d.domain) }, 201);
+    }
+  }
+
+  const domainMatch = pathname.match(/^\/api\/domains\/([^/]+)(\/verify)?$/);
+  if (domainMatch) {
+    const domain = normalizeHost(decodeURIComponent(domainMatch[1] ?? ""));
+    const d = (await store.listDomains(user.id)).find((x) => x.domain === domain);
+    if (!d) throw new ApiError(404, "Domain not found", "not_found");
+    if (domainMatch[2] && method === "POST") {
+      const ok = await checkDomainTxt(d.domain, d.token);
+      if (!ok) {
+        throw new ApiError(
+          422,
+          `TXT record not found yet at ${verificationRecordName(d.domain)} — DNS changes can take a few minutes`,
+          "verification_failed",
+        );
+      }
+      await store.markDomainVerified(user.id, d.domain);
+      return json({ ...d, verifiedAt: Date.now(), recordName: verificationRecordName(d.domain) });
+    }
+    if (!domainMatch[2] && method === "DELETE") {
+      await store.deleteDomain(user.id, d.domain);
+      return json({ success: true });
+    }
+  }
+
+  // ---------- scans ----------
+
   if (pathname === "/api/scans") {
     if (method === "GET") {
-      const search = url.searchParams.get("search") || undefined;
-      const status = url.searchParams.get("status") || undefined;
-      const limitStr = url.searchParams.get("limit");
-      const offsetStr = url.searchParams.get("offset");
-
-      const limit = limitStr ? parseInt(limitStr, 10) : undefined;
-      const offset = offsetStr ? parseInt(offsetStr, 10) : undefined;
-
-      const scans = listScans({ search, status, limit, offset });
-      return jsonResponse(scans);
+      const num = (k: string) => {
+        const v = url.searchParams.get(k);
+        const n = v ? parseInt(v, 10) : NaN;
+        return Number.isFinite(n) && n >= 0 ? n : undefined;
+      };
+      // Self-healing for multi-target launches whose hand-off was lost, and a
+      // fallback scheduler: the user's own due monitors run when they visit.
+      background(
+        runDueMonitors(origin, { userId: user.id, limit: 5 }).then(() => promoteQueued(user.id, origin)),
+      );
+      return json(
+        await store.listScans(user.id, {
+          search: url.searchParams.get("search") ?? undefined,
+          status: url.searchParams.get("status") ?? undefined,
+          limit: num("limit"),
+          offset: num("offset"),
+        }),
+      );
     }
 
     if (method === "POST") {
-      try {
-        const body = (await request.json()) as Partial<Scan>;
-        const targets = body.targets && body.targets.length > 0 ? body.targets : [body.target || "localhost"];
-        const primaryTarget = targets[0] ?? "localhost";
-
-        const id = body.id || `scan-${Date.now()}`;
-        const selectedAgentIds = body.config?.agents || AGENTS.map((a) => a.id);
-
-        const scanAgents: ScanAgent[] = AGENTS.filter((a) => selectedAgentIds.includes(a.id)).map((a, i) => ({
-          id: a.id,
-          name: a.name,
-          status: i === 0 ? "running" : "queued",
-          progress: 0,
-          logs: [`[${new Date().toTimeString().slice(0, 8)}] Agent ${a.name} registered`],
-        }));
-
-        const newScan: Scan = {
-          id,
-          name: body.name?.trim() || `Recon — ${primaryTarget}`,
-          target: primaryTarget,
-          targets,
-          tags: body.tags || [],
-          config: {
-            intensity: body.config?.intensity || "standard",
-            agents: selectedAgentIds,
-            ports: body.config?.ports || "top-1000",
-            stealth: body.config?.stealth ?? false,
-            scheduled: null,
-          },
-          status: "running",
-          paused: false,
-          createdAt: Date.now(),
-          agents: scanAgents,
-          findings: [],
-          pinned: body.pinned || false,
-        };
-
-        const created = createScan(newScan);
-        // Start background scan execution asynchronously
-        void scanEngine.startOrResumeScan(created.id);
-
-        return jsonResponse(created, 201);
-      } catch (err) {
-        return jsonResponse({ error: "Failed to create scan", detail: String(err) }, 400);
-      }
+      const body = await readJson<Partial<Scan>>(request);
+      const scans = await createScans(
+        user.id,
+        {
+          targets: body.targets?.length ? body.targets : [body.target ?? ""],
+          config: body.config,
+          name: body.name,
+          tags: body.tags,
+        },
+        { queued: false },
+      );
+      const first = scans[0]!;
+      background(runScanStep(first.id, origin));
+      return json(publicScan(first), 201);
     }
   }
 
-  // 6. Scan Specific Actions: /api/scans/:id/*
   const scanMatch = pathname.match(/^\/api\/scans\/([^/]+)(.*)$/);
   if (scanMatch) {
-    const scanId = scanMatch[1] ?? "";
-    const subPath = scanMatch[2] ?? "";
-    const scan = getScanById(scanId);
+    const scanId = decodeURIComponent(scanMatch[1] ?? "");
+    const sub = scanMatch[2] ?? "";
+    const scan = await ownedScan(user, scanId);
 
-    if (!scan) {
-      return jsonResponse({ error: "Scan not found" }, 404);
-    }
-
-    // SSE Real-time events stream
-    if (subPath === "/events" && method === "GET") {
-      const stream = new ReadableStream({
-        start(controller) {
-          const encoder = new TextEncoder();
-
-          const send = (eventType: string, data: unknown) => {
-            controller.enqueue(encoder.encode(`event: ${eventType}\ndata: ${JSON.stringify(data)}\n\n`));
-          };
-
-          // Initial snapshot
-          send("snapshot", getScanById(scanId));
-
-          const onEngineEvent = (evt: { type: string; data: unknown }) => {
-            send(evt.type, evt.data);
-          };
-
-          const eventName = `scan:${scanId}`;
-          scanEngine.on(eventName, onEngineEvent);
-
-          // Ping every 15s to keep connection alive
-          const pingIv = setInterval(() => {
-            try {
-              controller.enqueue(encoder.encode(`: ping\n\n`));
-            } catch {
-              clearInterval(pingIv);
-            }
-          }, 15000);
-
-          request.signal.addEventListener("abort", () => {
-            clearInterval(pingIv);
-            scanEngine.off(eventName, onEngineEvent);
-            try {
-              controller.close();
-            } catch {
-              // ignore
-            }
-          });
-        },
-      });
-
-      return new Response(stream, {
-        headers: {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache, no-transform",
-          Connection: "keep-alive",
-          "Access-Control-Allow-Origin": "*",
-        },
+    // Incremental event feed (polled by the client while a scan runs).
+    if (sub === "/events" && method === "GET") {
+      const after = parseInt(url.searchParams.get("after") ?? "0", 10) || 0;
+      const events = await store.listEvents(scanId, after);
+      kickIfStalled(scan, origin);
+      if (scan.status === "queued") background(promoteQueued(user.id, origin));
+      return json({
+        events,
+        status: scan.status,
+        paused: !!scan.paused,
+        cursor: events.length ? events[events.length - 1]!.seq : after,
       });
     }
 
-    // Cancel scan
-    if (subPath === "/cancel" && method === "POST") {
-      scanEngine.cancelScan(scanId);
-      const updated = getScanById(scanId);
-      return jsonResponse(updated);
+    if (sub === "/cancel" && method === "POST") {
+      // ?group=1 also cancels the launch's hosts that haven't started yet.
+      if (url.searchParams.get("group") === "1" && scan.groupId) {
+        const queued = await store.listScans(user.id, { status: "queued", limit: 500 });
+        for (const q of queued.filter((s) => s.groupId === scan.groupId && s.id !== scanId)) {
+          await store.patchScan(
+            q.id,
+            { status: "cancelled", finishedAt: Date.now() },
+            { onlyIfStatus: "queued" },
+          );
+        }
+      }
+      if (scan.status === "queued") {
+        await store.patchScan(
+          scanId,
+          { status: "cancelled", finishedAt: Date.now() },
+          { onlyIfStatus: "queued" },
+        );
+        await store.appendEvents(scanId, [
+          { type: "status", data: { status: "cancelled", paused: false }, at: Date.now() },
+        ]);
+      }
+      if (scan.status === "running") {
+        await store.patchScan(
+          scanId,
+          {
+            status: "cancelled",
+            paused: false,
+            finishedAt: Date.now(),
+            agents: scan.agents.map((a) =>
+              a.status === "running" || a.status === "queued"
+                ? { ...a, status: "failed", error: "Cancelled by operator" }
+                : a,
+            ),
+          },
+          { onlyIfStatus: "running" },
+        );
+        await store.appendEvents(scanId, [
+          { type: "status", data: { status: "cancelled", paused: false }, at: Date.now() },
+        ]);
+        background(promoteQueued(user.id, origin));
+      }
+      return json(publicScan((await store.getScan(scanId)) ?? scan));
     }
 
-    // Pause / Resume
-    if (subPath === "/pause" && method === "POST") {
-      scanEngine.pauseScan(scanId);
-      return jsonResponse({ paused: true });
+    if ((sub === "/pause" || sub === "/resume") && method === "POST") {
+      const paused = sub === "/pause";
+      if (scan.status !== "running")
+        throw new ApiError(409, "Only running scans can be paused or resumed", "conflict");
+      await store.patchScan(scanId, { paused });
+      await store.appendEvents(scanId, [
+        { type: "status", data: { status: "running", paused }, at: Date.now() },
+      ]);
+      if (!paused) scheduleStep(scanId, origin);
+      return json({ paused });
     }
 
-    if (subPath === "/resume" && method === "POST") {
-      scanEngine.resumeScan(scanId);
-      return jsonResponse({ paused: false });
-    }
-
-    // Retry agent
-    const retryMatch = subPath.match(/^\/agents\/([^/]+)\/retry$/);
+    const retryMatch = sub.match(/^\/agents\/([^/]+)\/retry$/);
     if (retryMatch && method === "POST") {
-      const agentId = retryMatch[1] ?? "";
-      scanEngine.retryAgent(scanId, agentId);
-      const updated = getScanById(scanId);
-      return jsonResponse(updated);
+      const agentId = decodeURIComponent(retryMatch[1] ?? "");
+      if (scan.status === "running" || scan.status === "queued")
+        throw new ApiError(409, "Wait for the scan to finish before retrying an agent", "conflict");
+      if (!scan.agents.some((a) => a.id === agentId))
+        throw new ApiError(404, "Agent not found", "not_found");
+      await assertWithinLimits(user.id);
+      const stamp = `[${new Date().toTimeString().slice(0, 8)}] Operator requested retry — agent queued`;
+      const updated = await store.patchScan(scanId, {
+        status: "running",
+        paused: false,
+        finishedAt: undefined,
+        agents: scan.agents.map((a) =>
+          a.id === agentId
+            ? { ...a, status: "queued", progress: 0, error: undefined, logs: [...a.logs, stamp] }
+            : a,
+        ),
+      });
+      background(runScanStep(scanId, origin));
+      return json(updated);
     }
 
-    // Export formats
-    if (subPath === "/export" && method === "GET") {
+    // AI analyst: executive summary + fix plan for the whole scan.
+    if (sub === "/ai/summary" && method === "POST") {
+      if (scan.status === "running" || scan.status === "queued")
+        throw new ApiError(409, "Wait for the scan to finish before summarizing it", "conflict");
+      await consumeAiQuota(user.id);
+      const ai = await summarizeScan(scan);
+      const updated = await store.patchScan(scanId, { ai });
+      return json(publicScan({ ...scan, ...(updated ?? { ai }) }));
+    }
+
+    // AI analyst: plain-language explanation and fix for one finding (cached on the finding).
+    const explainMatch = sub.match(/^\/findings\/(.+)\/explain$/);
+    if (explainMatch && method === "POST") {
+      const findingId = decodeURIComponent(explainMatch[1] ?? "");
+      const finding = scan.findings.find((f) => f.id === findingId);
+      if (!finding) throw new ApiError(404, "Finding not found", "not_found");
+      if (finding.explanation) return json(finding.explanation);
+      if (scan.status === "running" || scan.status === "queued")
+        throw new ApiError(409, "Wait for the scan to finish", "conflict");
+      await consumeAiQuota(user.id);
+      const exp = { ...(await explainFinding(scan, finding)), at: Date.now() };
+      const fresh = (await store.getScan(scanId)) ?? scan;
+      await store.patchScan(
+        scanId,
+        { findings: fresh.findings.map((f) => (f.id === findingId ? { ...f, explanation: exp } : f)) },
+        { onlyIfStatus: fresh.status },
+      );
+      return json(exp);
+    }
+
+    // Triage: status, note and the "investigate" flag of one finding.
+    const findingMatch = sub.match(/^\/findings\/([^/]+)$/);
+    if (findingMatch && method === "PATCH") {
+      if (scan.status === "running" || scan.status === "queued")
+        throw new ApiError(409, "Triage findings once the scan has finished", "conflict");
+      const findingId = decodeURIComponent(findingMatch[1] ?? "");
+      if (!scan.findings.some((f) => f.id === findingId))
+        throw new ApiError(404, "Finding not found", "not_found");
+      const body = await readJson<{ triageStatus?: string; triageNote?: string; investigate?: boolean }>(request);
+      const statuses = ["new", "confirmed", "false_positive", "remediated"] as const;
+      if (body.triageStatus !== undefined && !statuses.includes(body.triageStatus as never))
+        throw new ApiError(400, "Unknown triage status", "invalid_request");
+
+      const findings = scan.findings.map((f) => {
+        if (f.id !== findingId) return f;
+        const next = { ...f };
+        if (body.triageStatus !== undefined) {
+          next.triageStatus = body.triageStatus as (typeof statuses)[number];
+          next.triagedAt = Date.now();
+        }
+        if (typeof body.triageNote === "string") next.triageNote = body.triageNote.slice(0, 2000);
+        if (typeof body.investigate === "boolean") {
+          next.tags = body.investigate
+            ? [...new Set([...f.tags, "investigate"])]
+            : f.tags.filter((t) => t !== "investigate");
+        }
+        return next;
+      });
+      // Conditional on the status we read, so a retry started meanwhile isn't clobbered.
+      const updated = await store.patchScan(scanId, { findings }, { onlyIfStatus: scan.status });
+      if (!updated) throw new ApiError(409, "The scan changed; reload and try again", "conflict");
+      return json(publicScan({ ...scan, ...updated }));
+    }
+
+    if (sub === "/compliance" && method === "GET") {
+      if (scan.status !== "complete" && scan.status !== "partial")
+        throw new ApiError(409, "Compliance mapping is available once the scan finishes", "conflict");
+      return json(buildCompliance([scan]));
+    }
+
+    if (sub === "/export" && method === "GET") {
       const format = url.searchParams.get("format") || "json";
+      const pub = publicScan(scan);
+      const safeId = scan.id.replace(/[^a-zA-Z0-9_-]/g, "");
       if (format === "csv") {
-        return textResponse(scanToCsv(scan), "text/csv; charset=utf-8", 200, {
-          "Content-Disposition": `attachment; filename="${scan.id}.csv"`,
+        return text(scanToCsv(pub), "text/csv; charset=utf-8", {
+          "Content-Disposition": `attachment; filename="${safeId}.csv"`,
+        });
+      }
+      if (format === "sarif") {
+        return text(scanToSarif(pub), "application/sarif+json; charset=utf-8", {
+          "Content-Disposition": `attachment; filename="${safeId}.sarif"`,
+        });
+      }
+      if (format === "pdf") {
+        if (scan.status === "running" || scan.status === "queued")
+          throw new ApiError(409, "Wait for the scan to finish before generating a report", "conflict");
+        const bytes = await scanToPdf(pub, { settings: await store.getSettings(user.id) });
+        return new Response(bytes as unknown as BodyInit, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": `attachment; filename="${safeId}.pdf"`,
+            ...BASE_HEADERS,
+          },
         });
       }
       if (format === "markdown" || format === "md") {
-        return textResponse(scanToMarkdown(scan), "text/markdown; charset=utf-8", 200, {
-          "Content-Disposition": `attachment; filename="${scan.id}.md"`,
+        return text(scanToMarkdown(pub), "text/markdown; charset=utf-8", {
+          "Content-Disposition": `attachment; filename="${safeId}.md"`,
         });
       }
-      return textResponse(scanToJson(scan), "application/json; charset=utf-8", 200, {
-        "Content-Disposition": `attachment; filename="${scan.id}.json"`,
+      return text(scanToJson(pub), "application/json; charset=utf-8", {
+        "Content-Disposition": `attachment; filename="${safeId}.json"`,
       });
     }
 
-    // GET /api/scans/:id
-    if (subPath === "" && method === "GET") {
-      const counts = countFindingsBySeverity(scan.findings);
-      const risk = computeRiskScore(scan.findings);
-      const vectors = synthesizeAttackVectors(scan.findings);
-
-      return jsonResponse({
-        ...scan,
+    if (sub === "" && method === "GET") {
+      kickIfStalled(scan, origin);
+      return json({
+        ...publicScan(scan),
         synthesis: {
-          counts,
-          riskScore: risk,
-          vectors,
+          counts: countFindingsBySeverity(scan.findings),
+          riskScore: computeRiskScore(scan.findings),
+          vectors: synthesizeAttackVectors(scan.findings),
         },
       });
     }
 
-    // PATCH /api/scans/:id
-    if (subPath === "" && method === "PATCH") {
-      try {
-        const body = (await request.json()) as Partial<Scan>;
-        const updated = updateScanById(scanId, (curr) => ({
-          ...curr,
-          name: body.name !== undefined ? body.name : curr.name,
-          pinned: body.pinned !== undefined ? body.pinned : curr.pinned,
-          tags: body.tags !== undefined ? body.tags : curr.tags,
-          paused: body.paused !== undefined ? body.paused : curr.paused,
-        }));
-        if (body.paused !== undefined) {
-          if (body.paused) scanEngine.pauseScan(scanId);
-          else scanEngine.resumeScan(scanId);
-        }
-        return jsonResponse(updated);
-      } catch (err) {
-        return jsonResponse({ error: "Failed to update scan" }, 400);
-      }
+    if (sub === "" && method === "PATCH") {
+      const body = await readJson<Partial<Scan>>(request);
+      const updated = await store.patchScan(scanId, {
+        ...(typeof body.name === "string"
+          ? { name: body.name.trim().slice(0, 120) || scan.name }
+          : {}),
+        ...(typeof body.pinned === "boolean" ? { pinned: body.pinned } : {}),
+        ...(Array.isArray(body.tags)
+          ? { tags: body.tags.map((t) => String(t).slice(0, 40)).slice(0, 10) }
+          : {}),
+      });
+      return json(updated);
     }
 
-    // DELETE /api/scans/:id
-    if (subPath === "" && method === "DELETE") {
-      scanEngine.cancelScan(scanId);
-      const deleted = deleteScanById(scanId);
-      return jsonResponse({ success: deleted });
+    if (sub === "" && method === "DELETE") {
+      await store.deleteScan(scanId);
+      return json({ success: true });
     }
   }
 
-  return jsonResponse({ error: "Not Found", pathname }, 404);
+  return json({ error: "Not found", code: "not_found" }, 404);
 }
 
 /**
- * Node HTTP Request/Response adapter for Vite dev server middleware
+ * Node HTTP adapter for the Vite dev server middleware.
  */
 export function handleNodeApi(req: IncomingMessage, res: ServerResponse): void {
-  const protocol = "http";
   const host = req.headers.host || "localhost:3000";
-  const url = `${protocol}://${host}${req.url}`;
-
-  // Read body if method has payload
+  const url = `http://${host}${req.url}`;
   const hasBody = ["POST", "PUT", "PATCH"].includes((req.method || "").toUpperCase());
 
   const execute = async (body?: string) => {
     try {
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
-        if (v !== undefined) {
-          if (Array.isArray(v)) {
-            v.forEach((val) => headers.append(k, val));
-          } else {
-            headers.set(k, v);
-          }
-        }
+        if (v === undefined) continue;
+        if (Array.isArray(v)) v.forEach((val) => headers.append(k, val));
+        else headers.set(k, v);
       }
-
-      const reqInit: RequestInit = {
-        method: req.method || "GET",
-        headers,
-      };
-      if (hasBody && body) {
-        reqInit.body = body;
-      }
-      const webRequest = new Request(url, reqInit);
-
-      const webResponse = await handleApiRequest(webRequest);
+      const init: RequestInit = { method: req.method || "GET", headers };
+      if (hasBody && body) init.body = body;
+      const webResponse = await handleApiRequest(new Request(url, init));
 
       res.statusCode = webResponse.status;
-      webResponse.headers.forEach((val, key) => {
-        res.setHeader(key, val);
-      });
-
+      webResponse.headers.forEach((val, key) => res.setHeader(key, val));
       if (webResponse.body) {
         const reader = webResponse.body.getReader();
-        const pump = async () => {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) {
-              res.end();
-              break;
-            }
-            res.write(value);
-          }
-        };
-        await pump();
-      } else {
-        res.end();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          res.write(value);
+        }
       }
+      res.end();
     } catch (err) {
       console.error("[API Adapter Error]", err);
       if (!res.headersSent) {
         res.statusCode = 500;
         res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ error: "Internal Server Error", detail: String(err) }));
+        res.end(JSON.stringify({ error: "Internal server error" }));
       }
     }
   };
 
   if (hasBody) {
-    let bodyData = "";
+    let data = "";
     req.on("data", (chunk) => {
-      bodyData += chunk;
+      data += chunk;
+      if (data.length > 1_000_000) req.destroy();
     });
-    req.on("end", () => {
-      void execute(bodyData);
-    });
+    req.on("end", () => void execute(data));
   } else {
     void execute();
   }
 }
+
+/** Test hook for the AI quota. */
+export const consumeAiQuotaForTest = consumeAiQuota;
+/** Test hook for token creation rules. */
+export const createApiTokenForTest = (userId: string, body: Parameters<typeof createApiToken>[1]) =>
+  createApiToken({ id: userId, isAnonymous: false, via: "session" }, body);

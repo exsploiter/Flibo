@@ -1,3 +1,4 @@
+import { scanFetch } from "../net";
 import type { Finding } from "../types";
 
 export interface OsintResult {
@@ -7,7 +8,8 @@ export interface OsintResult {
 
 export async function runOsintAudit(
   target: string,
-  onLog?: (line: string) => void
+  onLog?: (line: string) => void,
+  onProgress: (pct: number) => void = () => {},
 ): Promise<OsintResult> {
   const findings: Finding[] = [];
   const logs: string[] = [];
@@ -25,7 +27,7 @@ export async function runOsintAudit(
   try {
     // 1. RDAP Domain Registration query
     const rdapUrl = `https://rdap.org/domain/${domain}`;
-    const res = await fetch(rdapUrl, { signal: AbortSignal.timeout(3500) }).catch(() => null);
+    const res = await scanFetch(rdapUrl, { signal: AbortSignal.timeout(3500) }).catch(() => null);
 
     if (res && res.status === 200) {
       const rdap = await res.json().catch(() => null);
@@ -50,8 +52,9 @@ export async function runOsintAudit(
     }
 
     // 2. Security.txt vulnerability contact check
+    onProgress(50);
     const secUrl = `https://${host}/.well-known/security.txt`;
-    const secRes = await fetch(secUrl, { signal: AbortSignal.timeout(2500) }).catch(() => null);
+    const secRes = await scanFetch(secUrl, { signal: AbortSignal.timeout(2500) }).catch(() => null);
     if (secRes && secRes.status === 200) {
       const secText = await secRes.text().catch(() => "");
       if (secText.includes("Contact:")) {

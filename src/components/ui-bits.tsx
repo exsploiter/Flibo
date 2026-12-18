@@ -25,6 +25,7 @@ export function SeverityBadge({ severity, className }: { severity: Severity; cla
 }
 
 export const SCAN_STATUS_LABEL: Record<ScanStatus, string> = {
+  queued: "Queued",
   running: "Running",
   complete: "Complete",
   partial: "Partial failure",
@@ -42,7 +43,9 @@ export function ScanStatusPill({ status, paused }: { status: ScanStatus; paused?
         ? "border-primary/40 bg-primary/10 text-primary"
         : status === "partial" || status === "failed"
           ? "border-critical/40 bg-critical/10 text-critical"
-          : "border-border bg-muted/40 text-muted-foreground";
+          : status === "queued"
+            ? "border-info/40 bg-info/10 text-info"
+            : "border-border bg-muted/40 text-muted-foreground";
   return (
     <span
       className={cn(

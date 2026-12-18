@@ -10,7 +10,11 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as AssetsRouteImport } from './routes/assets'
+import { Route as ComplianceRouteImport } from './routes/compliance'
+import { Route as DevelopersRouteImport } from './routes/developers'
 import { Route as HistoryRouteImport } from './routes/history'
+import { Route as MonitorsRouteImport } from './routes/monitors'
 import { Route as NewScanRouteImport } from './routes/new-scan'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as ScanIdRouteImport } from './routes/scan.$id'
@@ -20,9 +24,29 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const AssetsRoute = AssetsRouteImport.update({
+  id: '/assets',
+  path: '/assets',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ComplianceRoute = ComplianceRouteImport.update({
+  id: '/compliance',
+  path: '/compliance',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DevelopersRoute = DevelopersRouteImport.update({
+  id: '/developers',
+  path: '/developers',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const HistoryRoute = HistoryRouteImport.update({
   id: '/history',
   path: '/history',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const MonitorsRoute = MonitorsRouteImport.update({
+  id: '/monitors',
+  path: '/monitors',
   getParentRoute: () => rootRouteImport,
 } as any)
 const NewScanRoute = NewScanRouteImport.update({
@@ -43,14 +67,22 @@ const ScanIdRoute = ScanIdRouteImport.update({
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/assets': typeof AssetsRoute
+  '/compliance': typeof ComplianceRoute
+  '/developers': typeof DevelopersRoute
   '/history': typeof HistoryRoute
+  '/monitors': typeof MonitorsRoute
   '/new-scan': typeof NewScanRoute
   '/settings': typeof SettingsRoute
   '/scan/$id': typeof ScanIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/assets': typeof AssetsRoute
+  '/compliance': typeof ComplianceRoute
+  '/developers': typeof DevelopersRoute
   '/history': typeof HistoryRoute
+  '/monitors': typeof MonitorsRoute
   '/new-scan': typeof NewScanRoute
   '/settings': typeof SettingsRoute
   '/scan/$id': typeof ScanIdRoute
@@ -58,22 +90,58 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/assets': typeof AssetsRoute
+  '/compliance': typeof ComplianceRoute
+  '/developers': typeof DevelopersRoute
   '/history': typeof HistoryRoute
+  '/monitors': typeof MonitorsRoute
   '/new-scan': typeof NewScanRoute
   '/settings': typeof SettingsRoute
   '/scan/$id': typeof ScanIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/history' | '/new-scan' | '/settings' | '/scan/$id'
+  fullPaths:
+    | '/'
+    | '/assets'
+    | '/compliance'
+    | '/developers'
+    | '/history'
+    | '/monitors'
+    | '/new-scan'
+    | '/settings'
+    | '/scan/$id'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/history' | '/new-scan' | '/settings' | '/scan/$id'
-  id: '__root__' | '/' | '/history' | '/new-scan' | '/settings' | '/scan/$id'
+  to:
+    | '/'
+    | '/assets'
+    | '/compliance'
+    | '/developers'
+    | '/history'
+    | '/monitors'
+    | '/new-scan'
+    | '/settings'
+    | '/scan/$id'
+  id:
+    | '__root__'
+    | '/'
+    | '/assets'
+    | '/compliance'
+    | '/developers'
+    | '/history'
+    | '/monitors'
+    | '/new-scan'
+    | '/settings'
+    | '/scan/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  AssetsRoute: typeof AssetsRoute
+  ComplianceRoute: typeof ComplianceRoute
+  DevelopersRoute: typeof DevelopersRoute
   HistoryRoute: typeof HistoryRoute
+  MonitorsRoute: typeof MonitorsRoute
   NewScanRoute: typeof NewScanRoute
   SettingsRoute: typeof SettingsRoute
   ScanIdRoute: typeof ScanIdRoute
@@ -88,11 +156,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/assets': {
+      id: '/assets'
+      path: '/assets'
+      fullPath: '/assets'
+      preLoaderRoute: typeof AssetsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/compliance': {
+      id: '/compliance'
+      path: '/compliance'
+      fullPath: '/compliance'
+      preLoaderRoute: typeof ComplianceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/developers': {
+      id: '/developers'
+      path: '/developers'
+      fullPath: '/developers'
+      preLoaderRoute: typeof DevelopersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/history': {
       id: '/history'
       path: '/history'
       fullPath: '/history'
       preLoaderRoute: typeof HistoryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/monitors': {
+      id: '/monitors'
+      path: '/monitors'
+      fullPath: '/monitors'
+      preLoaderRoute: typeof MonitorsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/new-scan': {
@@ -121,7 +217,11 @@ declare module '@tanstack/react-router' {
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  AssetsRoute: AssetsRoute,
+  ComplianceRoute: ComplianceRoute,
+  DevelopersRoute: DevelopersRoute,
   HistoryRoute: HistoryRoute,
+  MonitorsRoute: MonitorsRoute,
   NewScanRoute: NewScanRoute,
   SettingsRoute: SettingsRoute,
   ScanIdRoute: ScanIdRoute,

@@ -1,13 +1,67 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Crosshair, History, Moon, Radar, Settings2, Sun, TerminalSquare, Zap } from "lucide-react";
+import { Boxes, CalendarClock, ShieldCheck, Code2, Crosshair, History, LogOut, Moon, Radar, Settings2, Sun, UserRound, Zap } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { useTheme } from "@/lib/theme";
+import { useAuth } from "@/lib/auth";
+import { AGENTS } from "@/lib/agents";
+import { useServerConfig } from "@/lib/server-config";
+
+function EngineStatus() {
+  const config = useServerConfig();
+  const mode = config?.mode ?? "…";
+  return (
+    <div className="rounded-2xl border border-border/50 bg-muted/30 p-3">
+      <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
+        <span className="relative flex size-2">
+          <span className="absolute inline-flex size-full animate-ping rounded-full bg-low opacity-60" />
+          <span className="relative inline-flex size-2 rounded-full bg-low" />
+        </span>
+        engine: {mode === "public" ? "cloud" : mode}
+      </div>
+      <div className="mt-1.5 flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
+        <Zap className="size-3 text-medium" />
+        {AGENTS.length} agents available
+      </div>
+      {config?.limits && (
+        <div className="mt-1.5 font-mono text-[11px] text-muted-foreground/80">
+          demo · {config.limits.maxScansPerDay} scans / day
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UserMenu() {
+  const { status, user, signOut } = useAuth();
+  if (status !== "signed-in" || !user) return null;
+  const label = user.is_anonymous ? "guest" : (user.email ?? user.user_metadata?.["user_name"] ?? "signed in");
+  return (
+    <div className="flex items-center gap-1.5">
+      <div className="hidden items-center gap-2 rounded-full border border-border/50 bg-muted/40 px-3 py-1.5 font-mono text-[11px] text-muted-foreground sm:flex">
+        <UserRound className="size-3.5" />
+        <span className="max-w-40 truncate">{String(label)}</span>
+      </div>
+      <button
+        onClick={() => void signOut()}
+        aria-label="Sign out"
+        title="Sign out"
+        className="flex size-9 items-center justify-center rounded-xl border border-border/50 bg-card text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+      >
+        <LogOut className="size-4" />
+      </button>
+    </div>
+  );
+}
 
 const NAV = [
   { to: "/", label: "Dashboard", icon: Radar },
   { to: "/new-scan", label: "New Scan", icon: Crosshair },
   { to: "/history", label: "History", icon: History },
+  { to: "/assets", label: "Assets", icon: Boxes },
+  { to: "/compliance", label: "Compliance", icon: ShieldCheck },
+  { to: "/monitors", label: "Monitors", icon: CalendarClock },
+  { to: "/developers", label: "Developers", icon: Code2 },
   { to: "/settings", label: "Settings", icon: Settings2 },
 ];
 
@@ -65,19 +119,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </nav>
 
         <div className="px-4 pb-5">
-          <div className="rounded-2xl border border-border/50 bg-muted/30 p-3">
-            <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
-              <span className="relative flex size-2">
-                <span className="absolute inline-flex size-full animate-ping rounded-full bg-low opacity-60" />
-                <span className="relative inline-flex size-2 rounded-full bg-low" />
-              </span>
-              engine: local · v0.9.1
-            </div>
-            <div className="mt-1.5 flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
-              <Zap className="size-3 text-medium" />
-              agents online · 5/5
-            </div>
-          </div>
+          <EngineStatus />
         </div>
       </aside>
 
@@ -112,10 +154,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </div>
 
             <div className="ml-auto flex items-center gap-2">
-              <div className="hidden items-center gap-2 rounded-full border border-border/50 bg-muted/40 px-3 py-1.5 font-mono text-[11px] text-muted-foreground sm:flex">
-                <span className="size-1.5 rounded-full bg-low" />
-                opsec · passive mode
-              </div>
+              <UserMenu />
               <button
                 onClick={toggle}
                 aria-label="Toggle theme"
@@ -138,8 +177,8 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         <footer className="no-print border-t border-border/40 bg-card/30 px-6 py-4">
           <div className="mx-auto flex max-w-[1440px] items-center justify-between font-mono text-[11px] text-muted-foreground/70">
-            <div>Flibo — private recon automation console · personal use</div>
-            <div>engine: v0.9.1 · opsec passive</div>
+            <div>Flibo — scan only systems you are authorized to test</div>
+            <div>{AGENTS.length} recon agents</div>
           </div>
         </footer>
       </div>
