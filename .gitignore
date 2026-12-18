@@ -57,3 +57,12 @@ bb78914e7c3aa96be72713724e3aa794.jpg
 
 # CI test report
 test-results.xml
+
+.vercel
+.env*
+
+# Supabase CLI local state (project link, pulled config)
+supabase/.temp/
+supabase/.gitignore
+supabase/README.md
+supabase/config.jsonc
