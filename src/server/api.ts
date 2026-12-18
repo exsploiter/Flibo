@@ -87,19 +87,53 @@ async function readJson<T>(request: Request): Promise<T> {
 }
 
 /**
- * Per-user daily cap on AI calls in the public demo, so a public URL can't
- * drain the operator's LLM quota. Uses the shared cache as a counter; a lost
- * increment under heavy concurrency only lets one or two extra calls through.
+ * AI calls in the public demo, so a public URL can't drain the operator's LLM
+ * quota: each user gets `maxAiPerWindow` calls per window, and all users
+ * together get `maxAiGlobalPerWindow` (guest accounts are free to create).
+ * A window starts at the first call after the previous one ended. Counters
+ * live in the shared cache; a lost increment under heavy concurrency only lets
+ * one or two extra calls through.
  */
+interface AiWindow {
+  count: number;
+  resetAt: number;
+}
+
 async function consumeAiQuota(userId: string): Promise<void> {
   if (!aiEnabled()) throw new ApiError(503, "AI analysis isn't configured on this server", "ai_disabled");
   if (!serverConfig.publicMode) return;
   const store = getStore();
-  const key = `ai-quota:${userId}:${new Date().toISOString().slice(0, 10)}`;
-  const used = (await store.getCache<number>(key)) ?? 0;
-  const max = serverConfig.limits.maxAiPerDay;
-  if (used >= max) throw new ApiError(429, `Daily AI limit reached (${max} per day in the public demo)`, "rate_limited");
-  await store.setCache(key, used + 1, 26 * 3_600_000);
+  const { maxAiPerWindow, maxAiGlobalPerWindow, aiWindowHours } = serverConfig.limits;
+  const windowMs = aiWindowHours * 3_600_000;
+  const now = Date.now();
+
+  const read = async (key: string): Promise<AiWindow> => {
+    const w = await store.getCache<AiWindow>(key);
+    return w && typeof w.count === "number" && w.resetAt > now ? w : { count: 0, resetAt: now + windowMs };
+  };
+  const userKey = `ai-window:${userId}`;
+  const globalKey = "ai-window:__global__";
+  const [mine, all] = await Promise.all([read(userKey), read(globalKey)]);
+
+  const refuse = (w: AiWindow, message: string): never => {
+    const retryAfter = Math.max(1, Math.ceil((w.resetAt - now) / 1000));
+    throw new RateLimitedError(retryAfter, `${message} Try again in ${formatWait(retryAfter)}.`);
+  };
+  if (mine.count >= maxAiPerWindow)
+    refuse(mine, `AI limit reached: ${maxAiPerWindow} uses every ${aiWindowHours} hours in the public demo.`);
+  if (all.count >= maxAiGlobalPerWindow) refuse(all, "The demo's shared AI allowance is used up for now.");
+
+  await Promise.all([
+    store.setCache(userKey, { count: mine.count + 1, resetAt: mine.resetAt }, mine.resetAt - now),
+    store.setCache(globalKey, { count: all.count + 1, resetAt: all.resetAt }, all.resetAt - now),
+  ]);
+}
+
+function formatWait(seconds: number): string {
+  const h = Math.floor(seconds / 3600);
+  const m = Math.ceil((seconds % 3600) / 60);
+  if (h === 0) return `${Math.max(1, m)} min`;
+  return m === 0 || m === 60 ? `${m === 60 ? h + 1 : h} h` : `${h} h ${m} min`;
 }
 
 function publicScan(s: StoredScan): Scan {
@@ -192,8 +226,11 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 class RateLimitedError extends ApiError {
-  constructor(public retryAfter: number) {
-    super(429, `Too many requests for this API token (limit ${rateLimitPerMinute()} per minute)`, "rate_limited");
+  constructor(
+    public retryAfter: number,
+    message = `Too many requests for this API token (limit ${rateLimitPerMinute()} per minute)`,
+  ) {
+    super(429, message, "rate_limited");
   }
 }
 

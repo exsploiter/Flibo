@@ -94,7 +94,11 @@ export const serverConfig = {
       maxActiveGlobal: intEnv("FLIBO_MAX_ACTIVE_GLOBAL", 8),
       maxCustomPorts: intEnv("FLIBO_MAX_CUSTOM_PORTS", 100),
       maxTargetsPerLaunch: intEnv("FLIBO_MAX_TARGETS_PER_LAUNCH", 5),
-      maxAiPerDay: intEnv("FLIBO_MAX_AI_PER_DAY", 20),
+      /** AI calls per user per window (summary + explain share it). */
+      maxAiPerWindow: intEnv("FLIBO_MAX_AI_PER_USER", 5),
+      /** AI calls across all users per window: guest sign-ins are free, so a per-user cap alone can be sidestepped. */
+      maxAiGlobalPerWindow: intEnv("FLIBO_MAX_AI_GLOBAL", 100),
+      aiWindowHours: intEnv("FLIBO_AI_WINDOW_HOURS", 6),
       maxMonitorsPerUser: intEnv("FLIBO_MAX_MONITORS_PER_USER", 3),
       maxTokensPerUser: intEnv("FLIBO_MAX_TOKENS_PER_USER", 10),
       apiRequestsPerMinute: intEnv("FLIBO_API_RATE_PER_MINUTE", 120),

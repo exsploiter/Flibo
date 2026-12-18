@@ -70,7 +70,9 @@ export interface ServerConfig {
     maxActiveGlobal: number;
     maxCustomPorts: number;
     maxTargetsPerLaunch: number;
-    maxAiPerDay: number;
+    maxAiPerWindow?: number;
+    maxAiGlobalPerWindow?: number;
+    aiWindowHours?: number;
     maxMonitorsPerUser?: number;
     maxTokensPerUser?: number;
     apiRequestsPerMinute?: number;

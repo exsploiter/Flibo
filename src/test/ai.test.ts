@@ -106,11 +106,30 @@ describe("AI analyst", () => {
     process.env["GROQ_API_KEY"] = "k";
     const { consumeAiQuotaForTest } = await import("../server/api");
     process.env["FLIBO_MODE"] = "public";
-    process.env["FLIBO_MAX_AI_PER_DAY"] = "2";
+    process.env["FLIBO_MAX_AI_PER_USER"] = "2";
+    process.env["FLIBO_MAX_AI_GLOBAL"] = "4";
     await consumeAiQuotaForTest("u1");
     await consumeAiQuotaForTest("u1");
-    await expect(consumeAiQuotaForTest("u1")).rejects.toMatchObject({ code: "rate_limited" });
-    await expect(consumeAiQuotaForTest("u2")).resolves.toBeUndefined();
+    const refused = consumeAiQuotaForTest("u1");
+    await expect(refused).rejects.toMatchObject({ code: "rate_limited", status: 429 });
+    await expect(refused).rejects.toMatchObject({ message: expect.stringMatching(/2 uses every 6 hours.*Try again in (5 h 59|6 h)/) });
+    await expect(refused).rejects.toHaveProperty("retryAfter");
+    // Another user has their own allowance...
+    await consumeAiQuotaForTest("u2");
+    await consumeAiQuotaForTest("u3");
+    // ...until the shared allowance (4) is used up.
+    await expect(consumeAiQuotaForTest("u4")).rejects.toMatchObject({ message: expect.stringMatching(/shared AI allowance/) });
+
+    // The window resets 6 hours after it started.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 6 * 3_600_000 + 1000);
+    try {
+      await expect(consumeAiQuotaForTest("u1")).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      delete process.env["FLIBO_MAX_AI_PER_USER"];
+      delete process.env["FLIBO_MAX_AI_GLOBAL"];
+    }
   });
 
   it("refuses to summarize a running scan", async () => {
