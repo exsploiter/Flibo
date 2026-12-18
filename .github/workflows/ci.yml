@@ -63,4 +63,5 @@ jobs:
           cache: npm
       - run: npm ci
       - name: ESLint (rules only; formatting is not enforced yet)
-        run: npx eslint src --rule 'prettier/prettier: off'
+        run: |
+          npx eslint src --rule 'prettier/prettier: off'
